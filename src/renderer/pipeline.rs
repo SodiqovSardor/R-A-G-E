@@ -1,14 +1,20 @@
 use ash::{Device, vk};
 
+use crate::core::shader_path;
 use crate::renderer::buffers::Vertex;
+use crate::renderer::hud::HudVertex;
 use crate::renderer::swapchain::DEPTH_FORMAT;
 
 pub const PUSH_CONSTANT_SIZE: u32 = 112;
+pub const HUD_PUSH_CONSTANT_SIZE: u32 = 8;
 
 fn read_spv(file_name: &str) -> Vec<u32> {
-    let path = format!("{}/shaders/{file_name}", env!("CARGO_MANIFEST_DIR"));
+    let path = shader_path(file_name);
     let bytes = std::fs::read(&path).unwrap_or_else(|e| {
-        panic!("Failed to read {path}: {e}. Run ./build_shaders.sh first.")
+        panic!(
+            "Failed to read {}: {e}. Run ./build_shaders.sh first.",
+            path.display()
+        )
     });
     assert!(
         bytes.len() % 4 == 0,
@@ -27,8 +33,11 @@ pub struct Pipeline {
     pub double_sided: vk::Pipeline,
     pub blend: vk::Pipeline,
     pub blend_double_sided: vk::Pipeline,
+    pub hud: vk::Pipeline,
     pub scene_set_layout: vk::DescriptorSetLayout,
     pub texture_set_layout: vk::DescriptorSetLayout,
+    pub hud_layout: vk::PipelineLayout,
+    pub hud_font_set_layout: vk::DescriptorSetLayout,
 }
 
 impl Pipeline {
@@ -57,6 +66,18 @@ impl Pipeline {
             let texture_set_layout = device
                 .create_descriptor_set_layout(&texture_layout_info, None)
                 .expect("Failed to create texture descriptor set layout");
+
+            let hud_font_binding = vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT);
+            let hud_font_bindings = [hud_font_binding];
+            let hud_font_layout_info =
+                vk::DescriptorSetLayoutCreateInfo::default().bindings(&hud_font_bindings);
+            let hud_font_set_layout = device
+                .create_descriptor_set_layout(&hud_font_layout_info, None)
+                .expect("Failed to create HUD font descriptor set layout");
 
             let vert_code = read_spv("standard.vert.spv");
             let frag_code = read_spv("standard.frag.spv");
@@ -257,6 +278,78 @@ impl Pipeline {
             device.destroy_shader_module(vert_module, None);
             device.destroy_shader_module(frag_module, None);
 
+            let hud_vert_code = read_spv("hud.vert.spv");
+            let hud_frag_code = read_spv("hud.frag.spv");
+            let hud_vert_info = vk::ShaderModuleCreateInfo::default().code(&hud_vert_code);
+            let hud_frag_info = vk::ShaderModuleCreateInfo::default().code(&hud_frag_code);
+            let hud_vert_module = device.create_shader_module(&hud_vert_info, None).unwrap();
+            let hud_frag_module = device.create_shader_module(&hud_frag_info, None).unwrap();
+            let hud_stages = [
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::VERTEX)
+                    .module(hud_vert_module)
+                    .name(c"main"),
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::FRAGMENT)
+                    .module(hud_frag_module)
+                    .name(c"main"),
+            ];
+
+            let hud_binding = HudVertex::binding_description();
+            let hud_attributes = HudVertex::attribute_descriptions();
+            let hud_vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+                .vertex_binding_descriptions(std::slice::from_ref(&hud_binding))
+                .vertex_attribute_descriptions(&hud_attributes);
+            let hud_input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+                .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            let hud_depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(false)
+                .depth_write_enable(false)
+                .depth_compare_op(vk::CompareOp::ALWAYS)
+                .min_depth_bounds(0.0)
+                .max_depth_bounds(1.0);
+            let hud_rasterization = vk::PipelineRasterizationStateCreateInfo::default()
+                .polygon_mode(vk::PolygonMode::FILL)
+                .cull_mode(vk::CullModeFlags::NONE)
+                .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+                .line_width(1.0);
+            let hud_push_range = vk::PushConstantRange::default()
+                .stage_flags(vk::ShaderStageFlags::VERTEX)
+                .offset(0)
+                .size(HUD_PUSH_CONSTANT_SIZE);
+            let hud_set_layouts = [hud_font_set_layout];
+            let hud_layout_info = vk::PipelineLayoutCreateInfo::default()
+                .set_layouts(&hud_set_layouts)
+                .push_constant_ranges(std::slice::from_ref(&hud_push_range));
+            let hud_layout = device
+                .create_pipeline_layout(&hud_layout_info, None)
+                .expect("Failed to create HUD pipeline layout");
+
+            let hud_pipeline_info = vk::GraphicsPipelineCreateInfo::default()
+                .stages(&hud_stages)
+                .vertex_input_state(&hud_vertex_input)
+                .input_assembly_state(&hud_input_assembly)
+                .viewport_state(&viewport_state)
+                .rasterization_state(&hud_rasterization)
+                .multisample_state(&multisampling)
+                .depth_stencil_state(&hud_depth_stencil)
+                .color_blend_state(&blend_blending)
+                .dynamic_state(&dynamic_state)
+                .layout(hud_layout)
+                .render_pass(render_pass)
+                .subpass(0);
+            let hud = device
+                .create_graphics_pipelines(
+                    vk::PipelineCache::null(),
+                    &[hud_pipeline_info],
+                    None,
+                )
+                .unwrap_or_else(|(_, err)| {
+                    panic!("Failed to create HUD graphics pipeline: {err:?}")
+                })[0];
+            device.destroy_shader_module(hud_vert_module, None);
+            device.destroy_shader_module(hud_frag_module, None);
+
             Self {
                 render_pass,
                 layout,
@@ -264,8 +357,11 @@ impl Pipeline {
                 double_sided,
                 blend,
                 blend_double_sided,
+                hud,
                 scene_set_layout,
                 texture_set_layout,
+                hud_layout,
+                hud_font_set_layout,
             }
         }
     }
@@ -276,6 +372,9 @@ impl Pipeline {
             device.destroy_pipeline(self.double_sided, None);
             device.destroy_pipeline(self.blend, None);
             device.destroy_pipeline(self.blend_double_sided, None);
+            device.destroy_pipeline(self.hud, None);
+            device.destroy_pipeline_layout(self.hud_layout, None);
+            device.destroy_descriptor_set_layout(self.hud_font_set_layout, None);
             device.destroy_pipeline_layout(self.layout, None);
             device.destroy_descriptor_set_layout(self.scene_set_layout, None);
             device.destroy_descriptor_set_layout(self.texture_set_layout, None);

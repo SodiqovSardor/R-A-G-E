@@ -63,6 +63,9 @@ pub fn normalize_model_key(path: &str) -> String {
         if let Ok(stripped) = candidate.strip_prefix(&assets_root) {
             return stripped.to_string_lossy().replace('\\', "/");
         }
+        if let Some(index) = trimmed.rfind("/assets/") {
+            return trimmed[index + "/assets/".len()..].to_string();
+        }
         return trimmed.to_string();
     }
     trimmed

@@ -288,10 +288,29 @@ impl GpuBuffer {
         size: vk::DeviceSize,
     ) -> Self {
         unsafe {
+            Self::new_mapped(
+                device,
+                instance,
+                physical_device,
+                size,
+                vk::BufferUsageFlags::UNIFORM_BUFFER,
+            )
+        }
+    }
+
+    /// Create a host-visible, persistently mapped buffer with the given usage.
+    pub unsafe fn new_mapped(
+        device: &Device,
+        instance: &Instance,
+        physical_device: vk::PhysicalDevice,
+        size: vk::DeviceSize,
+        usage: vk::BufferUsageFlags,
+    ) -> Self {
+        unsafe {
             let size = size.max(1);
             let buffer_info = vk::BufferCreateInfo::default()
                 .size(size)
-                .usage(vk::BufferUsageFlags::UNIFORM_BUFFER)
+                .usage(usage)
                 .sharing_mode(vk::SharingMode::EXCLUSIVE);
             let buffer = device.create_buffer(&buffer_info, None).unwrap();
 

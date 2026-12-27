@@ -93,6 +93,71 @@ impl GpuTexture {
         max_anisotropy: f32,
     ) -> Result<Self, String> {
         unsafe {
+            Self::from_data_filtered(
+                device,
+                instance,
+                physical_device,
+                queue,
+                command_pool,
+                descriptor_pool,
+                descriptor_layout,
+                data,
+                anisotropy_supported,
+                max_anisotropy,
+                vk::Filter::LINEAR,
+                vk::SamplerAddressMode::REPEAT,
+            )
+        }
+    }
+
+    /// Create a texture with nearest filtering and clamped coordinates.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn from_data_nearest(
+        device: &Device,
+        instance: &Instance,
+        physical_device: vk::PhysicalDevice,
+        queue: vk::Queue,
+        command_pool: vk::CommandPool,
+        descriptor_pool: vk::DescriptorPool,
+        descriptor_layout: vk::DescriptorSetLayout,
+        data: &TextureData,
+        anisotropy_supported: bool,
+        max_anisotropy: f32,
+    ) -> Result<Self, String> {
+        unsafe {
+            Self::from_data_filtered(
+                device,
+                instance,
+                physical_device,
+                queue,
+                command_pool,
+                descriptor_pool,
+                descriptor_layout,
+                data,
+                anisotropy_supported,
+                max_anisotropy,
+                vk::Filter::NEAREST,
+                vk::SamplerAddressMode::CLAMP_TO_EDGE,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn from_data_filtered(
+        device: &Device,
+        instance: &Instance,
+        physical_device: vk::PhysicalDevice,
+        queue: vk::Queue,
+        command_pool: vk::CommandPool,
+        descriptor_pool: vk::DescriptorPool,
+        descriptor_layout: vk::DescriptorSetLayout,
+        data: &TextureData,
+        anisotropy_supported: bool,
+        max_anisotropy: f32,
+        filter: vk::Filter,
+        address_mode: vk::SamplerAddressMode,
+    ) -> Result<Self, String> {
+        unsafe {
             if data.width == 0 || data.height == 0 {
                 return Err("texture has zero dimensions".to_string());
             }
@@ -200,14 +265,14 @@ impl GpuTexture {
                 }
             };
 
-            let anisotropy = anisotropy_supported && max_anisotropy > 1.0;
+            let anisotropy = filter == vk::Filter::LINEAR && anisotropy_supported && max_anisotropy > 1.0;
             let sampler_info = vk::SamplerCreateInfo::default()
-                .mag_filter(vk::Filter::LINEAR)
-                .min_filter(vk::Filter::LINEAR)
+                .mag_filter(filter)
+                .min_filter(filter)
                 .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
-                .address_mode_u(vk::SamplerAddressMode::REPEAT)
-                .address_mode_v(vk::SamplerAddressMode::REPEAT)
-                .address_mode_w(vk::SamplerAddressMode::REPEAT)
+                .address_mode_u(address_mode)
+                .address_mode_v(address_mode)
+                .address_mode_w(address_mode)
                 .anisotropy_enable(anisotropy)
                 .max_anisotropy(if anisotropy { max_anisotropy.min(16.0) } else { 1.0 })
                 .min_lod(0.0)

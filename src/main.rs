@@ -36,6 +36,7 @@ pub struct DemoGame {
     captured: bool,
     title: TitleUpdater,
     showcase_ready: bool,
+    last_hit: String,
 }
 
 impl Default for DemoGame {
@@ -45,6 +46,7 @@ impl Default for DemoGame {
             captured: false,
             title: TitleUpdater::default(),
             showcase_ready: false,
+            last_hit: "none".to_string(),
         }
     }
 }
@@ -244,6 +246,7 @@ impl Game for DemoGame {
             self.showcase_ready = true;
         }
 
+        ctx.audio.preload_sfx(SFX_PATH);
         let music_path = asset_path(MUSIC_PATH);
         if music_path.exists() {
             ctx.audio.play_music(&music_path, 0.55, true);
@@ -324,6 +327,11 @@ impl Game for DemoGame {
                         .map(|entity| entity.name.clone())
                         .unwrap_or_default();
                     println!("Raycast hit {name:?} at distance {:.2}", hit.distance);
+                    self.last_hit = if name.is_empty() {
+                        format!("unnamed @ {:.1}m", hit.distance)
+                    } else {
+                        format!("{name} @ {:.1}m", hit.distance)
+                    };
                     let forward = ctx.renderer.camera().forward();
                     if let Some(entity) = self.world.entity_by_id_mut(hit.entity_id) {
                         let is_dynamic = entity
@@ -335,7 +343,10 @@ impl Game for DemoGame {
                         }
                     }
                 }
-                None => println!("Raycast hit nothing"),
+                None => {
+                    self.last_hit = "none".to_string();
+                    println!("Raycast hit nothing");
+                }
             }
         }
 
@@ -368,6 +379,11 @@ impl Game for DemoGame {
             } else {
                 eprintln!("Warning: scene file not found: {}", scene_path.display());
             }
+        }
+
+        if ctx.input.key_pressed(KeyCode::KeyV) {
+            let muted = ctx.audio.toggle_mute();
+            println!("Audio {}", if muted { "muted" } else { "unmuted" });
         }
 
         if ctx.input.key_pressed(KeyCode::KeyM) {
@@ -406,6 +422,94 @@ impl Game for DemoGame {
     }
 
     fn render(&mut self, ctx: &mut EngineContext) {
+        let (screen_w, screen_h) = ctx.renderer.window_size();
+        let sw = screen_w as f32;
+        let sh = screen_h as f32;
+        let fps = ctx.time.fps;
+        let phase = self.world.phase;
+        let entity_count = self.world.entities().len();
+        let hit_text = self.last_hit.clone();
+        let muted = ctx.audio.is_muted();
+
+        {
+            let hud = ctx.renderer.hud_mut();
+            hud.clear();
+
+            let white = [0.96, 0.97, 1.0, 1.0];
+            let muted_text = [0.78, 0.82, 0.9, 0.95];
+
+            // Top-left badge and status.
+            hud.rect(12.0, 12.0, 132.0, 28.0, [0.06, 0.08, 0.13, 0.82]);
+            hud.rect_outline(12.0, 12.0, 132.0, 28.0, 2.0, [1.0, 0.72, 0.25, 1.0]);
+            hud.text(22.0, 18.0, 2.0, [1.0, 0.9, 0.62, 1.0], "R-A-G-E");
+
+            hud.text_shadow(
+                16.0,
+                48.0,
+                1.0,
+                white,
+                &format!("FPS {:.0}  ENTITIES {}", fps, entity_count),
+            );
+            let phase_text = match phase {
+                GamePhase::Menu => "MENU",
+                GamePhase::Playing => "PLAYING",
+                GamePhase::Paused => "PAUSED",
+                GamePhase::GameOver => "GAME OVER",
+                GamePhase::Victory => "VICTORY",
+            };
+            let phase_color = match phase {
+                GamePhase::Playing => [0.55, 0.95, 0.68, 1.0],
+                GamePhase::Paused => [1.0, 0.78, 0.32, 1.0],
+                _ => [0.9, 0.9, 0.95, 1.0],
+            };
+            hud.text_shadow(16.0, 60.0, 1.0, phase_color, phase_text);
+            hud.text_shadow(16.0, 72.0, 1.0, muted_text, &format!("HIT {}", hit_text));
+            if muted {
+                hud.text_shadow(16.0, 84.0, 1.0, [1.0, 0.45, 0.45, 1.0], "AUDIO MUTED");
+            }
+
+            // Center crosshair while playing.
+            if phase == GamePhase::Playing {
+                hud.crosshair(sw, sh, 8.0, 4.0, 1.5, [1.0, 1.0, 1.0, 0.65]);
+            }
+
+            // Bottom-left keybind strip.
+            hud.rect(8.0, sh - 26.0, sw - 16.0, 18.0, [0.02, 0.03, 0.06, 0.55]);
+            hud.text(
+                14.0,
+                sh - 20.0,
+                1.0,
+                [0.82, 0.86, 0.94, 0.95],
+                "WASD move  T mouse  P pause  F spawn  E ray  V mute  R reset  F5/F9 save/load",
+            );
+
+            // Centered translucent pause banner.
+            if phase == GamePhase::Paused {
+                let banner_w = 240.0;
+                let banner_h = 66.0;
+                let bx = (sw - banner_w) * 0.5;
+                let by = (sh - banner_h) * 0.5;
+                hud.rect(bx, by, banner_w, banner_h, [0.02, 0.03, 0.06, 0.72]);
+                hud.rect_outline(bx, by, banner_w, banner_h, 2.0, [1.0, 0.82, 0.35, 0.95]);
+                let (tw, th) = hud.measure_text(3.0, "PAUSED");
+                hud.text(
+                    bx + (banner_w - tw) * 0.5,
+                    by + 14.0,
+                    3.0,
+                    [1.0, 0.9, 0.62, 1.0],
+                    "PAUSED",
+                );
+                let (resume_w, _) = hud.measure_text(1.0, "P TO RESUME");
+                hud.text(
+                    bx + (banner_w - resume_w) * 0.5,
+                    by + 14.0 + th + 6.0,
+                    1.0,
+                    [0.85, 0.88, 0.95, 0.95],
+                    "P TO RESUME",
+                );
+            }
+        }
+
         ctx.renderer.draw_world(&self.world);
     }
 }

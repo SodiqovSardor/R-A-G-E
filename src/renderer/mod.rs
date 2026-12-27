@@ -1,5 +1,6 @@
 pub mod buffers;
 pub mod camera;
+pub mod hud;
 pub mod pipeline;
 pub mod swapchain;
 pub mod vulkan_context;
@@ -19,6 +20,7 @@ use crate::scene::entity::{Entity, MESH_KEY_CUBE, MESH_KEY_PLANE, MESH_KEY_SPHER
 use crate::scene::world::{EnvironmentSettings, PointLight, World};
 use buffers::{GpuBuffer, GpuMesh, MeshData, cube_mesh, plane_mesh, uv_sphere_mesh};
 use camera::Camera;
+use hud::{Hud, HudPushConstants, HudVertex, MAX_HUD_QUADS, VERTICES_PER_QUAD};
 use pipeline::Pipeline;
 use swapchain::{Swapchain, choose_surface_format};
 use vulkan_context::VulkanContext;
@@ -145,6 +147,9 @@ pub struct Renderer {
     descriptor_pool: vk::DescriptorPool,
     scene_ubo: GpuBuffer,
     scene_descriptor_set: vk::DescriptorSet,
+    hud: Hud,
+    hud_font: GpuTexture,
+    hud_vertex_buffer: GpuBuffer,
     model_mesh_ids: Vec<usize>,
     model_scale: f32,
     model_base_y: f32,
@@ -310,6 +315,30 @@ impl Renderer {
                 .buffer_info(&ubo_info);
             device.update_descriptor_sets(&[scene_write], &[]);
 
+            let hud_atlas = hud::font_atlas();
+            let hud_font = GpuTexture::from_data_nearest(
+                device,
+                instance,
+                physical_device,
+                queue,
+                command_pool,
+                descriptor_pool,
+                pipeline.hud_font_set_layout,
+                &hud_atlas,
+                context.sampler_anisotropy_supported,
+                context.max_anisotropy,
+            )
+            .expect("Failed to create HUD font texture");
+            let hud_buffer_size = (MAX_HUD_QUADS * VERTICES_PER_QUAD
+                * std::mem::size_of::<HudVertex>()) as vk::DeviceSize;
+            let hud_vertex_buffer = GpuBuffer::new_mapped(
+                device,
+                instance,
+                physical_device,
+                hud_buffer_size,
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+            );
+
             let swapchain = Swapchain::new(
                 instance,
                 device,
@@ -360,6 +389,9 @@ impl Renderer {
                 descriptor_pool,
                 scene_ubo,
                 scene_descriptor_set,
+                hud: Hud::new(),
+                hud_font,
+                hud_vertex_buffer,
                 model_mesh_ids: Vec::new(),
                 model_scale: 1.0,
                 model_base_y: 0.0,
@@ -375,16 +407,16 @@ impl Renderer {
 
     /// Auto-discover and load the first sorted `.glb`/`.gltf` in `assets/models/`.
     fn load_default_model(&mut self) {
-        let models_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/models");
-        let Some(path) = mesh::find_model_file(models_dir) else {
+        let models_dir = asset_path("models");
+        let Some(path) = mesh::find_model_file(&models_dir.to_string_lossy()) else {
             println!(
                 "No .glb/.gltf file in {}; rendering procedural meshes only.",
-                models_dir
+                models_dir.display()
             );
             return;
         };
         let key = mesh::normalize_model_key(&path);
-        match self.load_model(&path) {
+        match self.load_model(&key) {
             Ok(_) => {
                 let parts = self.mesh_groups.get(&key).cloned().unwrap_or_default();
                 if let Some(bounds) = self.mesh_bounds.get(&key).copied() {
@@ -571,6 +603,18 @@ impl Renderer {
 
     pub fn texture_count(&self) -> usize {
         self.textures.len()
+    }
+
+    pub fn window_size(&self) -> (u32, u32) {
+        self.window_size
+    }
+
+    pub fn hud(&self) -> &Hud {
+        &self.hud
+    }
+
+    pub fn hud_mut(&mut self) -> &mut Hud {
+        &mut self.hud
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -939,6 +983,48 @@ impl Renderer {
                 device.cmd_draw_indexed(cmd, mesh.index_count, 1, 0, 0, 0);
             }
 
+            let hud_vertices = self.hud.vertices();
+            if !hud_vertices.is_empty() {
+                let hud_bytes = std::slice::from_raw_parts(
+                    hud_vertices.as_ptr() as *const u8,
+                    hud_vertices.len() * std::mem::size_of::<HudVertex>(),
+                );
+                self.hud_vertex_buffer.write(hud_bytes);
+                let hud_push = HudPushConstants {
+                    screen_size: [
+                        self.swapchain.extent.width as f32,
+                        self.swapchain.extent.height as f32,
+                    ],
+                };
+                let hud_push_bytes = std::slice::from_raw_parts(
+                    &hud_push as *const HudPushConstants as *const u8,
+                    std::mem::size_of::<HudPushConstants>(),
+                );
+                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline.hud);
+                device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.pipeline.hud_layout,
+                    0,
+                    &[self.hud_font.descriptor_set],
+                    &[],
+                );
+                device.cmd_bind_vertex_buffers(
+                    cmd,
+                    0,
+                    &[self.hud_vertex_buffer.buffer],
+                    &[0],
+                );
+                device.cmd_push_constants(
+                    cmd,
+                    self.pipeline.hud_layout,
+                    vk::ShaderStageFlags::VERTEX,
+                    0,
+                    hud_push_bytes,
+                );
+                device.cmd_draw(cmd, hud_vertices.len() as u32, 1, 0, 0);
+            }
+
             device.cmd_end_render_pass(cmd);
             device.end_command_buffer(cmd).unwrap();
 
@@ -998,6 +1084,8 @@ impl Drop for Renderer {
             for mesh in &self.meshes {
                 mesh.destroy(device);
             }
+            self.hud_vertex_buffer.destroy(device);
+            self.hud_font.destroy(device);
             device.destroy_descriptor_pool(self.descriptor_pool, None);
             for texture in &self.textures {
                 texture.destroy(device);
@@ -1017,5 +1105,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<PushConstants>(), 112);
         assert_eq!(std::mem::size_of::<PointLightUniform>(), 32);
         assert_eq!(std::mem::size_of::<SceneUbo>(), 432);
+        assert_eq!(std::mem::size_of::<HudPushConstants>(), 8);
+        assert_eq!(std::mem::size_of::<HudVertex>(), 32);
     }
 }

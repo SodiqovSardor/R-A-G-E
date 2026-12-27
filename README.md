@@ -22,6 +22,8 @@ ECS dependency.
 - Supports double-sided materials through a separate pipeline.
 - Provides built-in cube, UV sphere and plane meshes, plus a white fallback
   texture and a checkerboard floor texture.
+- Draws a batched 2D HUD overlay with a procedural 8x8 bitmap font, colored
+  rectangles, bars, outlines, crosshairs and text.
 - Auto-discovers and loads a `.glb` or `.gltf` model from `assets/models/`.
 - Loads PNG/JPEG textures and glTF base-color textures.
 - Offers a vector-backed world with entities, transforms, tints, spin
@@ -29,7 +31,8 @@ ECS dependency.
   scene save/load.
 - Handles keyboard, mouse, scroll and pointer capture input.
 - Plays music and sound effects through `rodio` when an audio device is
-  available; otherwise logs warnings and runs silently.
+  available; otherwise logs warnings and runs silently. Sound effects can be
+  cached in memory, and master volume and mute are supported.
 - Provides basic math/physics helpers: AABB, ray intersections, sphere tests
   and gravity.
 - Includes a demo game demonstrating lights, fog, model loading, animated
@@ -66,6 +69,17 @@ Run the unit tests:
 cargo test
 ```
 
+Build a portable release folder with compiled shaders and assets:
+
+```sh
+./package.sh
+```
+
+The script compiles the shaders, runs `cargo build --release`, and stages
+`rage`, `shaders/*.spv` and `assets/` in `dist/rage-linux-wayland/`. The
+packaged binary works from any working directory because asset and shader
+lookups check the executable directory after the working directory.
+
 The tests cover math helpers, fixed timestep behavior, input state, physics
 intersections, procedural meshes, texture generation, scene serialization,
 scene file round-trips, asset path resolution and GPU struct sizes.
@@ -93,10 +107,13 @@ a shader source changes.
 | `T` | Toggle pointer capture |
 | `R` | Rebuild the demo showcase |
 | `P` | Pause or resume world updates |
+| `F` | Spawn a bouncing dynamic cube ahead of the camera |
+| `E` | Raycast from the camera center and push dynamic hits |
 | `F5` | Save scene JSON to `assets/scenes/demo_scene.json` |
 | `F9` | Load scene JSON from `assets/scenes/demo_scene.json` |
 | `M` | Toggle background music |
 | `N` | Play one-shot sound effect |
+| `V` | Toggle master audio mute |
 | `Escape` | Exit |
 
 On focus loss the demo releases pointer capture and the engine clears held
@@ -105,13 +122,19 @@ input state.
 The demo scene contains a checkered floor, crates, a spinning center cube,
 colored orbs, the auto-discovered model from `assets/models/`, three point
 lights, fog and a moving camera. If `assets/scenes/demo_scene.json` exists at
-startup, it is loaded instead of building the showcase.
+startup, it is loaded instead of building the showcase. The demo draws a HUD
+with the game badge, FPS, entity count, phase, last raycast hit, crosshair,
+key hints and a centered pause banner.
 
 ## Assets
 
-`asset_path` resolves relative paths under the project's `assets/` directory
-and returns absolute paths unchanged. Paths beginning with `assets/` are also
-resolved from the project root.
+`asset_path` resolves relative paths under an `assets/` directory and returns
+absolute paths unchanged. It checks the current working directory first, then
+the directory of the running executable, then the project root. Paths beginning
+with `assets/` are also accepted.
+
+Compiled shaders use the same lookup order for `shaders/*.spv` files, so a
+packaged release can start from any working directory.
 
 Missing optional assets log warnings and fall back without panicking.
 
@@ -153,6 +176,37 @@ Optional files:
 If no audio device can be opened or a file is missing/cannot be decoded, the
 engine logs a warning and continues silently.
 
+Sound effects are cached as raw bytes in memory, so repeated `play_sfx` calls
+decode from RAM. The audio API provides:
+
+- `preload_sfx(relative_path) -> bool`
+- `set_master_volume(volume)` / `master_volume() -> f32`
+- `set_music_volume(volume)` / `set_sfx_volume(volume)`
+- `toggle_mute() -> bool` / `is_muted() -> bool`
+
+Volume values are clamped to `0.0..=2.0`. Mute silences active music
+immediately and blocks new sound effects. Unmute restores the configured volume.
+
+### HUD
+
+The HUD is a single batched draw call that shares the main render pass. It uses
+one procedural 8x8 ASCII bitmap font atlas with a solid white cell for shapes.
+
+Access the draw list through `Renderer::hud_mut()` and clear it each frame:
+
+- `clear()`
+- `rect(x, y, w, h, color)`
+- `rect_outline(x, y, w, h, thickness, color)`
+- `bar(x, y, w, h, fill_ratio, bg_color, fill_color)`
+- `crosshair(screen_w, screen_h, size, gap, thickness, color)`
+- `text(x, y, scale, color, text)`
+- `text_shadow(x, y, scale, color, text)`
+- `measure_text(scale, text) -> (f32, f32)`
+
+Coordinates are in pixels with a top-left origin. Text supports newlines and
+clamps unknown characters to `?`. The batch holds up to 4096 quads; extra quads
+are dropped without panicking.
+
 ### Scenes
 
 Scenes are saved as pretty-printed JSON. A scene stores:
@@ -160,7 +214,8 @@ Scenes are saved as pretty-printed JSON. A scene stores:
 - environment settings (clear color, ambient, sun, fog and gravity)
 - point lights
 - game phase
-- entities (name, transform, mesh id, tint, visibility and spin velocity)
+- entities (name, tag, transform, mesh key, tint, visibility, spin velocity,
+  collider, velocity, restitution and lifetime)
 
 Example:
 
@@ -204,6 +259,8 @@ Shader sources live in `shaders/`:
 
 - `standard.vert`
 - `standard.frag`
+- `hud.vert`
+- `hud.frag`
 
 The standard pipeline uses:
 
@@ -236,7 +293,7 @@ depth to `[0, 1]`.
 | Module | Responsibility |
 |--------|----------------|
 | `src/core/` | `Game` trait, `EngineContext`, `asset_path`, window setup, pointer capture, fixed-step `Time` |
-| `src/renderer/` | Vulkan context, swapchain, depth/framebuffers, pipelines, GPU buffers, camera, draw loop, resource cleanup |
+| `src/renderer/` | Vulkan context, swapchain, depth/framebuffers, pipelines, GPU buffers, camera, HUD, draw loop, resource cleanup |
 | `src/assets/` | glTF/GLB mesh loading, procedural textures, GPU texture upload |
 | `src/scene/` | `World`, `Entity`, `Transform`, lights, environment settings, phases, timers, scene JSON |
 | `src/input/` | Keyboard, mouse and scroll state with per-frame pressed/released edges |
@@ -276,11 +333,12 @@ requests another redraw.
 
 - Vulkan `ash` with `ash-window`
 - Two render-target attachments: sRGB swapchain color and `D32_SFLOAT` depth
-- Four graphics pipelines sharing one pipeline layout and render pass:
+- Five graphics pipelines sharing one render pass:
   - opaque, back-face culled
   - opaque, double-sided
   - alpha blend, back-face culled, depth writes disabled
   - alpha blend, double-sided, depth writes disabled
+  - HUD overlay, depth test and write disabled, alpha blending, no culling
 - Clockwise/counter-clockwise front-face testing uses
   `FrontFace::COUNTER_CLOCKWISE`
 - Push constants are updated per draw; descriptor sets are rebound only when
