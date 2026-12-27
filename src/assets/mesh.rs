@@ -53,6 +53,24 @@ pub struct LoadedAsset {
     pub bounds: Aabb,
 }
 
+/// Normalize a model path into a stable asset key such as `models/foo.glb`.
+pub fn normalize_model_key(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    let trimmed = normalized.trim_start_matches("./");
+    let assets_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+    let candidate = Path::new(trimmed);
+    if candidate.is_absolute() {
+        if let Ok(stripped) = candidate.strip_prefix(&assets_root) {
+            return stripped.to_string_lossy().replace('\\', "/");
+        }
+        return trimmed.to_string();
+    }
+    trimmed
+        .strip_prefix("assets/")
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
 pub fn find_model_file(dir: &str) -> Option<String> {
     let mut candidates: Vec<PathBuf> = std::fs::read_dir(dir)
         .ok()?

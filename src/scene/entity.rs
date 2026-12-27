@@ -3,45 +3,109 @@ use serde::{Deserialize, Serialize};
 
 use crate::scene::transform::Transform;
 
-fn default_tint() -> [f32; 4] {
+pub const MESH_KEY_CUBE: &str = "builtin:cube";
+pub const MESH_KEY_SPHERE: &str = "builtin:sphere";
+pub const MESH_KEY_PLANE: &str = "builtin:plane";
+
+/// Monotonic entity identifier. Never reused after an entity is despawned.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct EntityId(pub u64);
+
+pub(crate) fn default_tint() -> [f32; 4] {
     [1.0, 1.0, 1.0, 1.0]
 }
 
-fn default_visible() -> bool {
+pub(crate) fn default_visible() -> bool {
     true
 }
 
-fn default_spin() -> Vec3 {
+pub(crate) fn default_spin() -> Vec3 {
     Vec3::ZERO
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) fn default_velocity() -> Vec3 {
+    Vec3::ZERO
+}
+
+pub(crate) fn default_restitution() -> f32 {
+    0.0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ColliderShape {
+    Box {
+        half_extents: [f32; 3],
+        offset: [f32; 3],
+    },
+    Sphere {
+        radius: f32,
+        offset: [f32; 3],
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Collider {
+    pub shape: ColliderShape,
+    pub is_static: bool,
+    pub is_trigger: bool,
+    pub use_gravity: bool,
+}
+
+impl Default for Collider {
+    fn default() -> Self {
+        Self {
+            shape: ColliderShape::Box {
+                half_extents: [0.5, 0.5, 0.5],
+                offset: [0.0, 0.0, 0.0],
+            },
+            is_static: false,
+            is_trigger: false,
+            use_gravity: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Entity {
+    pub id: EntityId,
     pub name: String,
+    pub tag: String,
     pub transform: Transform,
     pub mesh_id: usize,
-    #[serde(default = "default_tint")]
     pub tint: [f32; 4],
-    #[serde(default = "default_visible")]
     pub visible: bool,
-    #[serde(default = "default_spin")]
     pub spin: Vec3,
+    pub collider: Option<Collider>,
+    pub velocity: Vec3,
+    pub restitution: f32,
+    pub lifetime: Option<f32>,
 }
 
 impl Entity {
     pub fn new(transform: Transform, mesh_id: usize) -> Self {
         Self {
+            id: EntityId(0),
             name: String::new(),
+            tag: String::new(),
             transform,
             mesh_id,
             tint: default_tint(),
             visible: true,
             spin: default_spin(),
+            collider: None,
+            velocity: default_velocity(),
+            restitution: default_restitution(),
+            lifetime: None,
         }
     }
 
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         self.name = name.into();
+        self
+    }
+
+    pub fn with_tag(mut self, tag: impl Into<String>) -> Self {
+        self.tag = tag.into();
         self
     }
 
@@ -58,5 +122,104 @@ impl Entity {
     pub fn with_visible(mut self, visible: bool) -> Self {
         self.visible = visible;
         self
+    }
+
+    pub fn with_collider(mut self, collider: Collider) -> Self {
+        self.collider = Some(collider);
+        self
+    }
+
+    pub fn with_velocity(mut self, velocity: Vec3) -> Self {
+        self.velocity = velocity;
+        self
+    }
+
+    pub fn with_restitution(mut self, restitution: f32) -> Self {
+        self.restitution = restitution;
+        self
+    }
+
+    pub fn with_lifetime(mut self, lifetime: Option<f32>) -> Self {
+        self.lifetime = lifetime;
+        self
+    }
+}
+
+/// Serializable entity record used by [`crate::scene::world::SceneData`].
+///
+/// Stores a stable `mesh_key` string instead of a runtime `mesh_id`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EntityData {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub tag: String,
+    pub transform: Transform,
+    #[serde(default)]
+    pub mesh_key: String,
+    #[serde(default = "default_tint")]
+    pub tint: [f32; 4],
+    #[serde(default = "default_visible")]
+    pub visible: bool,
+    #[serde(default = "default_spin")]
+    pub spin: Vec3,
+    #[serde(default)]
+    pub collider: Option<Collider>,
+    #[serde(default = "default_velocity")]
+    pub velocity: Vec3,
+    #[serde(default = "default_restitution")]
+    pub restitution: f32,
+    #[serde(default)]
+    pub lifetime: Option<f32>,
+    /// Legacy integer mesh id accepted when reading older scene files.
+    #[serde(rename = "mesh_id", default, skip_serializing)]
+    pub legacy_mesh_id: Option<usize>,
+}
+
+impl EntityData {
+    pub fn from_entity(entity: &Entity, mesh_key: String) -> Self {
+        Self {
+            name: entity.name.clone(),
+            tag: entity.tag.clone(),
+            transform: entity.transform,
+            mesh_key,
+            tint: entity.tint,
+            visible: entity.visible,
+            spin: entity.spin,
+            collider: entity.collider,
+            velocity: entity.velocity,
+            restitution: entity.restitution,
+            lifetime: entity.lifetime,
+            legacy_mesh_id: None,
+        }
+    }
+
+    /// Return the stable mesh key, accepting legacy `mesh_id` files.
+    pub fn effective_mesh_key(&self) -> &str {
+        if !self.mesh_key.is_empty() {
+            return &self.mesh_key;
+        }
+        if let Some(mesh_id) = self.legacy_mesh_id {
+            return builtin_mesh_key(mesh_id).unwrap_or(MESH_KEY_CUBE);
+        }
+        MESH_KEY_CUBE
+    }
+}
+
+pub fn builtin_mesh_key(mesh_id: usize) -> Option<&'static str> {
+    match mesh_id {
+        0 => Some(MESH_KEY_CUBE),
+        1 => Some(MESH_KEY_SPHERE),
+        2 => Some(MESH_KEY_PLANE),
+        _ => None,
+    }
+}
+
+pub fn builtin_mesh_id(mesh_key: &str) -> Option<usize> {
+    match mesh_key {
+        MESH_KEY_CUBE => Some(0),
+        MESH_KEY_SPHERE => Some(1),
+        MESH_KEY_PLANE => Some(2),
+        _ => None,
     }
 }

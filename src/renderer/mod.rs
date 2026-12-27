@@ -4,15 +4,18 @@ pub mod pipeline;
 pub mod swapchain;
 pub mod vulkan_context;
 
+use std::collections::HashMap;
+
 use ash::vk;
 use glam::{Mat4, Vec3};
 use winit::window::Window;
 
 use crate::assets::mesh::{self, LoadedMaterial};
 use crate::assets::texture::{self, GpuTexture};
+use crate::core::asset_path;
 use crate::input::Input;
 use crate::physics::Aabb;
-use crate::scene::entity::Entity;
+use crate::scene::entity::{Entity, MESH_KEY_CUBE, MESH_KEY_PLANE, MESH_KEY_SPHERE};
 use crate::scene::world::{EnvironmentSettings, PointLight, World};
 use buffers::{GpuBuffer, GpuMesh, MeshData, cube_mesh, plane_mesh, uv_sphere_mesh};
 use camera::Camera;
@@ -131,6 +134,14 @@ pub struct Renderer {
     mesh_materials: Vec<usize>,
     materials: Vec<Material>,
     textures: Vec<GpuTexture>,
+    /// Stable mesh key -> primary mesh id (built-ins and loaded models).
+    pub mesh_keys: HashMap<String, usize>,
+    /// Reverse lookup for every mesh id, including extra primitives of a model.
+    mesh_key_ids: HashMap<usize, String>,
+    /// All mesh ids belonging to one model key.
+    mesh_groups: HashMap<String, Vec<usize>>,
+    /// Bounds of loaded models, used for demo grounding.
+    mesh_bounds: HashMap<String, Aabb>,
     descriptor_pool: vk::DescriptorPool,
     scene_ubo: GpuBuffer,
     scene_descriptor_set: vk::DescriptorSet,
@@ -241,7 +252,7 @@ impl Renderer {
                 texture: checker_index,
                 ..Material::default()
             };
-            let mut materials = vec![default_material, floor_material];
+            let materials = vec![default_material, floor_material];
 
             let builtin_meshes: [MeshData; 3] = [
                 cube_mesh(),
@@ -260,91 +271,19 @@ impl Renderer {
                 mesh_materials.push(if index == PLANE_MESH { 1 } else { 0 });
             }
 
-            let mut model_mesh_ids = Vec::new();
-            let mut model_bounds: Option<Aabb> = None;
-            let models_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/models");
-            match mesh::find_model_file(models_dir) {
-                Some(path) => match mesh::load_gltf_asset(&path) {
-                    Ok(asset) => {
-                        let total_vertices: usize =
-                            asset.meshes.iter().map(|m| m.mesh.vertices.len()).sum();
-                        let total_indices: usize =
-                            asset.meshes.iter().map(|m| m.mesh.indices.len()).sum();
-                        println!(
-                            "Loaded model {}: {} mesh(es), {} vertices, {} indices",
-                            path,
-                            asset.meshes.len(),
-                            total_vertices,
-                            total_indices
-                        );
-                        model_bounds = Some(asset.bounds);
-                        for loaded in asset.meshes {
-                            let texture_index = if let Some(texture_data) =
-                                loaded.material.texture.as_ref()
-                            {
-                                match GpuTexture::from_data(
-                                    device,
-                                    instance,
-                                    physical_device,
-                                    queue,
-                                    command_pool,
-                                    descriptor_pool,
-                                    pipeline.texture_set_layout,
-                                    texture_data,
-                                    context.sampler_anisotropy_supported,
-                                    context.max_anisotropy,
-                                ) {
-                                    Ok(gpu_texture) => {
-                                        let index = textures.len();
-                                        textures.push(gpu_texture);
-                                        index
-                                    }
-                                    Err(err) => {
-                                        eprintln!(
-                                            "Warning: failed to upload texture for {:?}: {err}; using white.",
-                                            loaded.material.name
-                                        );
-                                        0
-                                    }
-                                }
-                            } else {
-                                0
-                            };
-
-                            let material_index = materials.len();
-                            materials.push(Material::from_loaded(&loaded.material, texture_index));
-                            let mesh_index = meshes.len();
-                            meshes.push(GpuMesh::from_data(
-                                device,
-                                instance,
-                                physical_device,
-                                &loaded.mesh,
-                            ));
-                            mesh_materials.push(material_index);
-                            model_mesh_ids.push(mesh_index);
-                        }
-                    }
-                    Err(err) => eprintln!("Failed to load model {}: {}", path, err),
-                },
-                None => println!(
-                    "No .glb/.gltf file in {}; rendering procedural meshes only.",
-                    models_dir
-                ),
-            }
-
-            let (model_scale, model_base_y) = match model_bounds {
-                Some(bounds) => {
-                    let extent = bounds.size();
-                    let max_extent = extent.x.max(extent.y).max(extent.z);
-                    let scale = if max_extent > 1e-6 {
-                        1.5 / max_extent
-                    } else {
-                        1.0
-                    };
-                    (scale, -1.0 - bounds.min.y * scale)
-                }
-                None => (1.0, 0.0),
-            };
+            let mut mesh_keys = HashMap::new();
+            mesh_keys.insert(MESH_KEY_CUBE.to_string(), CUBE_MESH);
+            mesh_keys.insert(MESH_KEY_SPHERE.to_string(), SPHERE_MESH);
+            mesh_keys.insert(MESH_KEY_PLANE.to_string(), PLANE_MESH);
+            let mut mesh_key_ids = HashMap::new();
+            mesh_key_ids.insert(CUBE_MESH, MESH_KEY_CUBE.to_string());
+            mesh_key_ids.insert(SPHERE_MESH, MESH_KEY_SPHERE.to_string());
+            mesh_key_ids.insert(PLANE_MESH, MESH_KEY_PLANE.to_string());
+            let mut mesh_groups = HashMap::new();
+            mesh_groups.insert(MESH_KEY_CUBE.to_string(), vec![CUBE_MESH]);
+            mesh_groups.insert(MESH_KEY_SPHERE.to_string(), vec![SPHERE_MESH]);
+            mesh_groups.insert(MESH_KEY_PLANE.to_string(), vec![PLANE_MESH]);
+            let mesh_bounds = HashMap::new();
 
             let scene_ubo = GpuBuffer::new_uniform(
                 device,
@@ -398,7 +337,7 @@ impl Renderer {
             let mut camera = Camera::default();
             camera.set_aspect(width as f32, height as f32);
 
-            let renderer = Self {
+            let mut renderer = Self {
                 context,
                 swapchain,
                 pipeline,
@@ -414,19 +353,168 @@ impl Renderer {
                 mesh_materials,
                 materials,
                 textures,
+                mesh_keys,
+                mesh_key_ids,
+                mesh_groups,
+                mesh_bounds,
                 descriptor_pool,
                 scene_ubo,
                 scene_descriptor_set,
-                model_mesh_ids,
-                model_scale,
-                model_base_y,
+                model_mesh_ids: Vec::new(),
+                model_scale: 1.0,
+                model_base_y: 0.0,
             };
             renderer.upload_scene_ubo(
                 &EnvironmentSettings::default(),
                 &[],
             );
+            renderer.load_default_model();
             renderer
         }
+    }
+
+    /// Auto-discover and load the first sorted `.glb`/`.gltf` in `assets/models/`.
+    fn load_default_model(&mut self) {
+        let models_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/models");
+        let Some(path) = mesh::find_model_file(models_dir) else {
+            println!(
+                "No .glb/.gltf file in {}; rendering procedural meshes only.",
+                models_dir
+            );
+            return;
+        };
+        let key = mesh::normalize_model_key(&path);
+        match self.load_model(&path) {
+            Ok(_) => {
+                let parts = self.mesh_groups.get(&key).cloned().unwrap_or_default();
+                if let Some(bounds) = self.mesh_bounds.get(&key).copied() {
+                    let extent = bounds.size();
+                    let max_extent = extent.x.max(extent.y).max(extent.z);
+                    let scale = if max_extent > 1e-6 {
+                        1.5 / max_extent
+                    } else {
+                        1.0
+                    };
+                    self.model_scale = scale;
+                    self.model_base_y = -1.0 - bounds.min.y * scale;
+                }
+                self.model_mesh_ids = parts;
+            }
+            Err(err) => eprintln!("Failed to load model {}: {}", path, err),
+        }
+    }
+
+    /// Load a `.glb`/`.gltf` model once and cache its GPU resources under a
+    /// stable normalized key. Returns the primary mesh id.
+    pub fn load_model(&mut self, relative_path: &str) -> Result<usize, String> {
+        let key = mesh::normalize_model_key(relative_path);
+        if let Some(&mesh_id) = self.mesh_keys.get(&key) {
+            return Ok(mesh_id);
+        }
+
+        let resolved = asset_path(&key);
+        if !resolved.exists() {
+            let message = format!("model file not found: {}", resolved.display());
+            eprintln!("Warning: failed to load model {:?}: {message}", key);
+            return Err(message);
+        }
+        let resolved_str = resolved.to_string_lossy().into_owned();
+        let asset = match mesh::load_gltf_asset(&resolved_str) {
+            Ok(asset) => asset,
+            Err(err) => {
+                eprintln!("Warning: failed to load model {:?}: {err}", key);
+                return Err(err);
+            }
+        };
+
+        let bounds = asset.bounds;
+        let mesh_count = asset.meshes.len();
+        let total_vertices: usize = asset.meshes.iter().map(|m| m.mesh.vertices.len()).sum();
+        let total_indices: usize = asset.meshes.iter().map(|m| m.mesh.indices.len()).sum();
+        let mut mesh_ids = Vec::with_capacity(mesh_count);
+
+        unsafe {
+            for loaded in asset.meshes {
+                let texture_index = if let Some(texture_data) = loaded.material.texture.as_ref() {
+                    let uploaded = GpuTexture::from_data(
+                        &self.context.device,
+                        &self.context.instance,
+                        self.context.physical_device,
+                        self.context.queue,
+                        self.command_pool,
+                        self.descriptor_pool,
+                        self.pipeline.texture_set_layout,
+                        texture_data,
+                        self.context.sampler_anisotropy_supported,
+                        self.context.max_anisotropy,
+                    );
+                    match uploaded {
+                        Ok(gpu_texture) => {
+                            let index = self.textures.len();
+                            self.textures.push(gpu_texture);
+                            index
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "Warning: failed to upload texture for {:?}: {err}; using white.",
+                                loaded.material.name
+                            );
+                            0
+                        }
+                    }
+                } else {
+                    0
+                };
+
+                let material_index = self.materials.len();
+                self.materials
+                    .push(Material::from_loaded(&loaded.material, texture_index));
+                let mesh_index = self.meshes.len();
+                let gpu_mesh = GpuMesh::from_data(
+                    &self.context.device,
+                    &self.context.instance,
+                    self.context.physical_device,
+                    &loaded.mesh,
+                );
+                self.meshes.push(gpu_mesh);
+                self.mesh_materials.push(material_index);
+                mesh_ids.push(mesh_index);
+            }
+        }
+
+        let Some(&first_id) = mesh_ids.first() else {
+            let message = format!("model {key:?} contains no meshes");
+            eprintln!("Warning: {message}");
+            return Err(message);
+        };
+
+        self.mesh_keys.insert(key.clone(), first_id);
+        for &mesh_id in &mesh_ids {
+            self.mesh_key_ids.insert(mesh_id, key.clone());
+        }
+        self.mesh_groups.insert(key.clone(), mesh_ids);
+        self.mesh_bounds.insert(key, bounds);
+        println!(
+            "Loaded model {}: {mesh_count} mesh(es), {total_vertices} vertices, {total_indices} indices",
+            resolved.display()
+        );
+        Ok(first_id)
+    }
+
+    /// Return the stable key of a mesh id, if it is registered.
+    pub fn mesh_key(&self, mesh_id: usize) -> Option<&str> {
+        self.mesh_key_ids.get(&mesh_id).map(String::as_str)
+    }
+
+    /// Resolve a stable mesh key, loading a model on demand when needed.
+    pub fn resolve_mesh_key(&mut self, mesh_key: &str) -> Option<usize> {
+        if let Some(&mesh_id) = self.mesh_keys.get(mesh_key) {
+            return Some(mesh_id);
+        }
+        if mesh_key.starts_with("builtin:") {
+            return None;
+        }
+        self.load_model(mesh_key).ok()
     }
 
     unsafe fn allocate_command_buffers(

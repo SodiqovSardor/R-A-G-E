@@ -14,7 +14,7 @@ use crate::core::window::{TitleUpdater, WindowConfig, create_window, set_cursor_
 use crate::core::{EngineContext, Game, asset_path};
 use crate::input::Input;
 use crate::renderer::{CUBE_MESH, PLANE_MESH, Renderer, SPHERE_MESH};
-use crate::scene::entity::Entity;
+use crate::scene::entity::{Collider, ColliderShape, Entity};
 use crate::scene::transform::Transform;
 use crate::scene::world::{GamePhase, PointLight, World};
 use glam::Vec3;
@@ -62,7 +62,16 @@ impl DemoGame {
                 ),
                 PLANE_MESH,
             )
-            .with_name("floor"),
+            .with_name("floor")
+            .with_collider(Collider {
+                shape: ColliderShape::Box {
+                    half_extents: [0.5, 0.5, 0.5],
+                    offset: [0.0, -0.5, 0.0],
+                },
+                is_static: true,
+                is_trigger: false,
+                use_gravity: false,
+            }),
         );
 
         let palette = [
@@ -92,7 +101,16 @@ impl DemoGame {
                         CUBE_MESH,
                     )
                     .with_name(format!("crate_{gx}_{gz}"))
-                    .with_tint(color),
+                    .with_tint(color)
+                    .with_collider(Collider {
+                        shape: ColliderShape::Box {
+                            half_extents: [0.5, 0.5, 0.5],
+                            offset: [0.0, 0.0, 0.0],
+                        },
+                        is_static: true,
+                        is_trigger: false,
+                        use_gravity: false,
+                    }),
                 );
             }
         }
@@ -128,7 +146,16 @@ impl DemoGame {
                     SPHERE_MESH,
                 )
                 .with_name(format!("orb_{index}"))
-                .with_tint(color),
+                .with_tint(color)
+                .with_collider(Collider {
+                    shape: ColliderShape::Sphere {
+                        radius: 0.5,
+                        offset: [0.0, 0.0, 0.0],
+                    },
+                    is_static: true,
+                    is_trigger: true,
+                    use_gravity: false,
+                }),
             );
         }
 
@@ -200,7 +227,7 @@ impl Game for DemoGame {
     fn init(&mut self, ctx: &mut EngineContext) {
         let scene_path = asset_path(SCENE_PATH);
         if scene_path.exists() {
-            match World::load_scene(&scene_path) {
+            match World::load_scene_with(&scene_path, |key| ctx.renderer.resolve_mesh_key(key)) {
                 Ok(world) => {
                     println!("Loaded scene {}", scene_path.display());
                     self.world = world;
@@ -220,6 +247,13 @@ impl Game for DemoGame {
         let music_path = asset_path(MUSIC_PATH);
         if music_path.exists() {
             ctx.audio.play_music(&music_path, 0.55, true);
+        }
+    }
+
+    fn fixed_update(&mut self, _ctx: &mut EngineContext, fixed_dt: f32) {
+        if self.world.phase == GamePhase::Playing {
+            let gravity = self.world.environment.gravity;
+            let _events = physics::step_physics(&mut self.world, fixed_dt, gravity);
         }
     }
 
@@ -249,9 +283,71 @@ impl Game for DemoGame {
             self.world.set_phase(next);
         }
 
+        if ctx.input.key_pressed(KeyCode::KeyF) {
+            let camera = ctx.renderer.camera();
+            let forward = camera.forward();
+            let spawn_position = camera.eye + forward * 2.5;
+            self.world.spawn_entity(
+                Entity::new(
+                    Transform::from_translation_rotation_scale(
+                        spawn_position,
+                        Vec3::ZERO,
+                        Vec3::splat(0.6),
+                    ),
+                    CUBE_MESH,
+                )
+                .with_name("bouncing_cube")
+                .with_tag("spawned")
+                .with_tint([1.0, 0.45, 0.2, 1.0])
+                .with_collider(Collider {
+                    shape: ColliderShape::Box {
+                        half_extents: [0.5, 0.5, 0.5],
+                        offset: [0.0, 0.0, 0.0],
+                    },
+                    is_static: false,
+                    is_trigger: false,
+                    use_gravity: true,
+                })
+                .with_velocity(forward * 2.0)
+                .with_restitution(0.45)
+                .with_lifetime(Some(20.0)),
+            );
+        }
+
+        if ctx.input.key_pressed(KeyCode::KeyE) {
+            let ray = ctx.renderer.camera().center_ray();
+            match physics::raycast_world(&self.world, &ray, 60.0, None) {
+                Some(hit) => {
+                    let name = self
+                        .world
+                        .entity_by_id(hit.entity_id)
+                        .map(|entity| entity.name.clone())
+                        .unwrap_or_default();
+                    println!("Raycast hit {name:?} at distance {:.2}", hit.distance);
+                    let forward = ctx.renderer.camera().forward();
+                    if let Some(entity) = self.world.entity_by_id_mut(hit.entity_id) {
+                        let is_dynamic = entity
+                            .collider
+                            .map(|collider| !collider.is_static && !collider.is_trigger)
+                            .unwrap_or(false);
+                        if is_dynamic {
+                            entity.velocity += Vec3::Y * 4.0 + forward * 2.5;
+                        }
+                    }
+                }
+                None => println!("Raycast hit nothing"),
+            }
+        }
+
         if ctx.input.key_pressed(KeyCode::F5) {
             let scene_path = asset_path(SCENE_PATH);
-            match self.world.save_scene(&scene_path) {
+            let renderer = &ctx.renderer;
+            match self
+                .world
+                .save_scene_with(&scene_path, |mesh_id| {
+                    renderer.mesh_key(mesh_id).map(str::to_string)
+                })
+            {
                 Ok(()) => println!("Saved scene {}", scene_path.display()),
                 Err(err) => eprintln!("Warning: {err}"),
             }
@@ -260,7 +356,9 @@ impl Game for DemoGame {
         if ctx.input.key_pressed(KeyCode::F9) {
             let scene_path = asset_path(SCENE_PATH);
             if scene_path.exists() {
-                match World::load_scene(&scene_path) {
+                match World::load_scene_with(&scene_path, |key| {
+                    ctx.renderer.resolve_mesh_key(key)
+                }) {
                     Ok(world) => {
                         self.world = world;
                         println!("Loaded scene {}", scene_path.display());
