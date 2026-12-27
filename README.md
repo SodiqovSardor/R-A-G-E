@@ -333,4 +333,3 @@ simulation:
 - No audio streaming/playlist management beyond music and one-shot effects.
 - Fatal Vulkan/window initialization failures exit with an error message and
   caught panic instead of recovering; missing optional assets never panic.
-# R-A-G-E
