@@ -3,23 +3,37 @@ use std::path::{Path, PathBuf};
 use glam::{Mat3, Mat4, Vec3};
 use gltf::image::Source as ImageSource;
 
-use crate::assets::texture::{TextureData, load_texture_bytes, load_texture_file};
+use crate::assets::texture::{TextureData, load_texture_bytes};
+use crate::core::read_asset_bytes;
 use crate::physics::Aabb;
 use crate::renderer::buffers::{MeshData, Vertex, compute_aabb, compute_flat_normals};
+
+/// Optional PBR texture maps of a material.
+#[derive(Clone, Debug, Default)]
+pub struct MaterialMaps {
+    pub base_color: Option<TextureData>,
+    pub normal: Option<TextureData>,
+    pub metallic_roughness: Option<TextureData>,
+    pub emissive: Option<TextureData>,
+    pub occlusion: Option<TextureData>,
+}
 
 /// Owned material values extracted from a glTF material.
 #[derive(Clone, Debug)]
 pub struct LoadedMaterial {
     pub name: String,
     pub base_color: [f32; 4],
+    pub metallic: f32,
+    pub roughness: f32,
     pub emissive: [f32; 3],
     pub unlit: bool,
-    pub specular: f32,
-    pub shininess: f32,
+    pub normal_scale: f32,
+    pub occlusion_strength: f32,
     pub alpha_cutoff: Option<f32>,
     pub blend: bool,
+    pub mask: bool,
     pub double_sided: bool,
-    pub texture: Option<TextureData>,
+    pub maps: MaterialMaps,
 }
 
 impl Default for LoadedMaterial {
@@ -27,14 +41,17 @@ impl Default for LoadedMaterial {
         Self {
             name: String::new(),
             base_color: [1.0, 1.0, 1.0, 1.0],
+            metallic: 0.0,
+            roughness: 0.5,
             emissive: [0.0, 0.0, 0.0],
             unlit: false,
-            specular: 0.04,
-            shininess: 32.0,
+            normal_scale: 1.0,
+            occlusion_strength: 1.0,
             alpha_cutoff: None,
             blend: false,
+            mask: false,
             double_sided: false,
-            texture: None,
+            maps: MaterialMaps::default(),
         }
     }
 }
@@ -148,22 +165,24 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn load_gltf_texture(
-    material: &gltf::Material<'_>,
+fn load_image_source(
+    image: &gltf::Image<'_>,
     buffers: &[gltf::buffer::Data],
     base_dir: &Path,
+    material_name: &str,
 ) -> Option<TextureData> {
-    let info = material
-        .pbr_metallic_roughness()
-        .base_color_texture()?;
-    let texture = info.texture();
-    let image = texture.source();
     let result = match image.source() {
         ImageSource::View { view, .. } => {
-            let data = buffers.get(view.buffer().index())?;
+            let Some(data) = buffers.get(view.buffer().index()) else {
+                return None;
+            };
             let start = view.offset();
-            let end = start.checked_add(view.length())?;
-            let bytes = data.0.get(start..end)?;
+            let Some(end) = start.checked_add(view.length()) else {
+                return None;
+            };
+            let Some(bytes) = data.0.get(start..end) else {
+                return None;
+            };
             load_texture_bytes(bytes)
         }
         ImageSource::Uri { uri, .. } => {
@@ -176,19 +195,33 @@ fn load_gltf_texture(
             } else {
                 base_dir.join(decoded)
             };
-            load_texture_file(&path)
+            let path_string = path.to_string_lossy().into_owned();
+            match read_asset_bytes(&path_string) {
+                Ok(bytes) => load_texture_bytes(&bytes),
+                Err(err) => Err(err),
+            }
         }
     };
     match result {
         Ok(texture_data) => Some(texture_data),
         Err(err) => {
             eprintln!(
-                "Warning: failed to load texture for material {:?}: {err}",
-                material.name().unwrap_or("unnamed")
+                "Warning: failed to load texture for material {material_name:?}: {err}"
             );
             None
         }
     }
+}
+
+fn load_map(
+    info: Option<gltf::texture::Info<'_>>,
+    buffers: &[gltf::buffer::Data],
+    base_dir: &Path,
+    material_name: &str,
+) -> Option<TextureData> {
+    let info = info?;
+    let image = info.texture().source();
+    load_image_source(&image, buffers, base_dir, material_name)
 }
 
 fn material_from_gltf(
@@ -202,29 +235,60 @@ fn material_from_gltf(
     let roughness = pbr.roughness_factor().clamp(0.0, 1.0);
     let emissive_strength = material.emissive_strength().unwrap_or(1.0).max(0.0);
     let emissive_factor = material.emissive_factor();
-    let (alpha_cutoff, blend) = match material.alpha_mode() {
-        gltf::material::AlphaMode::Opaque => (None, false),
+    let (alpha_cutoff, blend, mask) = match material.alpha_mode() {
+        gltf::material::AlphaMode::Opaque => (None, false, false),
         gltf::material::AlphaMode::Mask => {
-            (Some(material.alpha_cutoff().unwrap_or(0.5)), false)
+            (Some(material.alpha_cutoff().unwrap_or(0.5)), false, true)
         }
-        gltf::material::AlphaMode::Blend => (None, true),
+        gltf::material::AlphaMode::Blend => (None, true, false),
     };
+    let name = material.name().unwrap_or("material").to_string();
+    let base_color_map = load_map(pbr.base_color_texture(), buffers, base_dir, &name);
+    let metallic_roughness_map = load_map(pbr.metallic_roughness_texture(), buffers, base_dir, &name);
+    let normal_info = material.normal_texture();
+    let normal_scale = normal_info
+        .as_ref()
+        .map(|info| info.scale().max(0.0))
+        .unwrap_or(1.0);
+    let normal_map = normal_info.and_then(|info| {
+        let image = info.texture().source();
+        load_image_source(&image, buffers, base_dir, &name)
+    });
+    let emissive_map = load_map(material.emissive_texture(), buffers, base_dir, &name);
+    let occlusion_info = material.occlusion_texture();
+    let occlusion_strength = occlusion_info
+        .as_ref()
+        .map(|info| info.strength().clamp(0.0, 1.0))
+        .unwrap_or(1.0);
+    let occlusion_map = occlusion_info.and_then(|info| {
+        let image = info.texture().source();
+        load_image_source(&image, buffers, base_dir, &name)
+    });
 
     LoadedMaterial {
-        name: material.name().unwrap_or("material").to_string(),
+        name,
         base_color,
+        metallic,
+        roughness,
         emissive: [
             emissive_factor[0] * emissive_strength,
             emissive_factor[1] * emissive_strength,
             emissive_factor[2] * emissive_strength,
         ],
         unlit: material.unlit(),
-        specular: (0.04 + metallic * 0.46).clamp(0.0, 1.0),
-        shininess: 4.0 + (1.0 - roughness).powi(2) * 124.0,
+        normal_scale,
+        occlusion_strength,
         alpha_cutoff,
         blend,
+        mask,
         double_sided: material.double_sided(),
-        texture: load_gltf_texture(material, buffers, base_dir),
+        maps: MaterialMaps {
+            base_color: base_color_map,
+            normal: normal_map,
+            metallic_roughness: metallic_roughness_map,
+            emissive: emissive_map,
+            occlusion: occlusion_map,
+        },
     }
 }
 
@@ -317,7 +381,8 @@ fn primitive_to_mesh(
 
 /// Load every mesh primitive from a glTF/GLB file into CPU-side data.
 pub fn load_gltf_asset(path: &str) -> Result<LoadedAsset, String> {
-    let gltf = gltf::Gltf::open(path).map_err(|err| format!("gltf open failed: {err}"))?;
+    let bytes = read_asset_bytes(path)?;
+    let gltf = gltf::Gltf::from_slice(&bytes).map_err(|err| format!("gltf parse failed: {err}"))?;
     let base_dir = Path::new(path)
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())

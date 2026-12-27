@@ -86,6 +86,71 @@ pub fn shader_path(file_name: &str) -> PathBuf {
     manifest_default
 }
 
+/// Read an asset file through the single asset lookup layer.
+///
+/// A future embedded or APK asset backend only needs to replace this function
+/// (and [`shader_path`]) so the rest of the engine keeps working.
+pub fn read_asset_bytes(relative_path: &str) -> Result<Vec<u8>, String> {
+    let path = asset_path(relative_path);
+    std::fs::read(&path).map_err(|err| format!("failed to read asset {}: {err}", path.display()))
+}
+
+/// Read a compiled shader (`.spv`) through the single shader lookup layer.
+pub fn read_shader_bytes(relative_path: &str) -> Result<Vec<u8>, String> {
+    let path = shader_path(relative_path);
+    std::fs::read(&path)
+        .map_err(|err| format!("failed to read shader {}: {err}", path.display()))
+}
+
+/// Pick a writable-looking cache directory without assuming it exists.
+///
+/// Prefers `XDG_CACHE_HOME`, then `LOCALAPPDATA`, then `HOME/.cache`, and
+/// finally a `.cache` folder beside `fallback_dir`. Paths are joined with
+/// [`PathBuf`] so no platform separator is hardcoded.
+pub fn cache_path_in(
+    filename: &str,
+    xdg_cache_home: Option<&str>,
+    local_app_data: Option<&str>,
+    home: Option<&str>,
+    fallback_dir: &Path,
+) -> PathBuf {
+    fn non_empty(value: Option<&str>) -> Option<&str> {
+        value.filter(|value| !value.trim().is_empty())
+    }
+    let base = if let Some(dir) = non_empty(xdg_cache_home) {
+        PathBuf::from(dir)
+    } else if let Some(dir) = non_empty(local_app_data) {
+        PathBuf::from(dir)
+    } else if let Some(dir) = non_empty(home) {
+        PathBuf::from(dir).join(".cache")
+    } else {
+        fallback_dir.join(".cache")
+    };
+    base.join(filename)
+}
+
+/// Cache file path for engine data such as the pipeline cache.
+///
+/// The directory is not created here and may be read-only; callers must
+/// ignore write errors.
+pub fn cache_path(filename: &str) -> PathBuf {
+    let xdg = std::env::var("XDG_CACHE_HOME").ok();
+    let local_app_data = std::env::var("LOCALAPPDATA").ok();
+    let home = std::env::var("HOME").ok();
+    let fallback = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    cache_path_in(
+        filename,
+        xdg.as_deref(),
+        local_app_data.as_deref(),
+        home.as_deref(),
+        &fallback,
+    )
+}
+
 /// Shared engine services passed to the active [`Game`].
 pub struct EngineContext {
     pub renderer: Renderer,
@@ -121,6 +186,36 @@ mod tests {
 
         let absolute = asset_path("/tmp/opencode/absolute.png");
         assert_eq!(absolute, PathBuf::from("/tmp/opencode/absolute.png"));
+    }
+
+    #[test]
+    fn cache_path_prefers_platform_environment_then_fallback() {
+        let fallback = Path::new("/tmp/rage-fallback");
+        assert_eq!(
+            cache_path_in("rage_pipeline.cache", Some("/xdg"), Some("/local"), Some("/home"), fallback),
+            PathBuf::from("/xdg").join("rage_pipeline.cache")
+        );
+        assert_eq!(
+            cache_path_in("rage_pipeline.cache", None, Some("/local"), Some("/home"), fallback),
+            PathBuf::from("/local").join("rage_pipeline.cache")
+        );
+        assert_eq!(
+            cache_path_in("rage_pipeline.cache", Some(""), None, Some("/home"), fallback),
+            PathBuf::from("/home").join(".cache").join("rage_pipeline.cache")
+        );
+        assert_eq!(
+            cache_path_in("rage_pipeline.cache", None, None, None, fallback),
+            fallback.join(".cache").join("rage_pipeline.cache")
+        );
+        let resolved = cache_path("rage_pipeline.cache");
+        assert!(resolved.ends_with("rage_pipeline.cache"));
+        assert!(resolved.is_absolute());
+    }
+
+    #[test]
+    fn read_asset_and_shader_bytes_report_missing_files() {
+        assert!(read_asset_bytes("models/definitely_missing_rage_file.glb").is_err());
+        assert!(read_shader_bytes("definitely_missing_rage_file.spv").is_err());
     }
 
     #[test]

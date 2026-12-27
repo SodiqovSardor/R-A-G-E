@@ -171,9 +171,51 @@ pub fn perspective_rh_vk(fov_y_radians: f32, aspect: f32, near: f32, far: f32) -
     )
 }
 
+/// Matching right-handed orthographic projection with the same Vulkan
+/// conventions as [`perspective_rh_vk`]: Y is flipped and depth maps to
+/// `[0, 1]`. Use it for directional shadow frusta.
+pub fn orthographic_rh_vk(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) -> Mat4 {
+    let width = (right - left).max(1e-6);
+    let height = (top - bottom).max(1e-6);
+    let depth = near - far;
+    let depth = if depth.abs() < 1e-6 { -1e-6 } else { depth };
+
+    Mat4::from_cols(
+        Vec4::new(2.0 / width, 0.0, 0.0, 0.0),
+        Vec4::new(0.0, -2.0 / height, 0.0, 0.0),
+        Vec4::new(0.0, 0.0, 1.0 / depth, 0.0),
+        Vec4::new(
+            -(right + left) / width,
+            (top + bottom) / height,
+            near / depth,
+            1.0,
+        ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn orthographic_rh_vk_flips_y_and_maps_depth_to_zero_one() {
+        let vp = orthographic_rh_vk(-2.0, 2.0, -1.0, 1.0, 0.5, 10.5);
+        let near_left = vp * Vec4::new(-2.0, 1.0, -0.5, 1.0);
+        assert!((near_left.x - (-1.0)).abs() < 1e-5);
+        assert!((near_left.y - (-1.0)).abs() < 1e-5, "top maps to Vulkan y=-1");
+        assert!((near_left.z - 0.0).abs() < 1e-5);
+        assert!((near_left.w - 1.0).abs() < 1e-5);
+
+        let far_right = vp * Vec4::new(2.0, -1.0, -10.5, 1.0);
+        assert!((far_right.x - 1.0).abs() < 1e-5);
+        assert!((far_right.y - 1.0).abs() < 1e-5, "bottom maps to Vulkan y=+1");
+        assert!((far_right.z - 1.0).abs() < 1e-5);
+        assert!((far_right.w - 1.0).abs() < 1e-5);
+
+        let center = vp * Vec4::new(0.0, 0.0, -5.5, 1.0);
+        assert!(center.x.abs() < 1e-5 && center.y.abs() < 1e-5);
+        assert!((center.z - 0.5).abs() < 1e-5);
+    }
 
     #[test]
     fn center_ray_matches_camera_forward_and_screen_center() {

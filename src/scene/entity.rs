@@ -31,6 +31,26 @@ pub(crate) fn default_restitution() -> f32 {
     0.0
 }
 
+pub(crate) fn default_mass() -> f32 {
+    1.0
+}
+
+pub(crate) fn default_friction() -> f32 {
+    0.5
+}
+
+pub(crate) fn default_linear_damping() -> f32 {
+    0.05
+}
+
+pub(crate) fn default_angular_damping() -> f32 {
+    0.05
+}
+
+pub(crate) fn default_use_ccd() -> bool {
+    false
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ColliderShape {
     Box {
@@ -38,6 +58,13 @@ pub enum ColliderShape {
         offset: [f32; 3],
     },
     Sphere {
+        radius: f32,
+        offset: [f32; 3],
+    },
+    Capsule {
+        /// Half height of the cylinder part, without the two end caps.
+        half_height: f32,
+        /// Radius of the cylinder and end caps.
         radius: f32,
         offset: [f32; 3],
     },
@@ -49,6 +76,25 @@ pub struct Collider {
     pub is_static: bool,
     pub is_trigger: bool,
     pub use_gravity: bool,
+    /// Mass in kg for dynamic bodies. 0 or a negative value lets Jolt compute it
+    /// from the shape density.
+    #[serde(default = "default_mass")]
+    pub mass: f32,
+    /// Coulomb friction coefficient.
+    #[serde(default = "default_friction")]
+    pub friction: f32,
+    /// Bounciness in `0..=1`. The entity's `restitution` is also used when larger.
+    #[serde(default = "default_restitution")]
+    pub restitution: f32,
+    /// Linear velocity damping factor per second.
+    #[serde(default = "default_linear_damping")]
+    pub linear_damping: f32,
+    /// Angular velocity damping factor per second.
+    #[serde(default = "default_angular_damping")]
+    pub angular_damping: f32,
+    /// Use Jolt's linear-cast motion quality for fast bodies.
+    #[serde(default = "default_use_ccd")]
+    pub use_ccd: bool,
 }
 
 impl Default for Collider {
@@ -61,6 +107,12 @@ impl Default for Collider {
             is_static: false,
             is_trigger: false,
             use_gravity: true,
+            mass: default_mass(),
+            friction: default_friction(),
+            restitution: default_restitution(),
+            linear_damping: default_linear_damping(),
+            angular_damping: default_angular_damping(),
+            use_ccd: default_use_ccd(),
         }
     }
 }
@@ -77,6 +129,7 @@ pub struct Entity {
     pub spin: Vec3,
     pub collider: Option<Collider>,
     pub velocity: Vec3,
+    pub angular_velocity: Vec3,
     pub restitution: f32,
     pub lifetime: Option<f32>,
 }
@@ -94,6 +147,7 @@ impl Entity {
             spin: default_spin(),
             collider: None,
             velocity: default_velocity(),
+            angular_velocity: default_velocity(),
             restitution: default_restitution(),
             lifetime: None,
         }
@@ -134,6 +188,11 @@ impl Entity {
         self
     }
 
+    pub fn with_angular_velocity(mut self, angular_velocity: Vec3) -> Self {
+        self.angular_velocity = angular_velocity;
+        self
+    }
+
     pub fn with_restitution(mut self, restitution: f32) -> Self {
         self.restitution = restitution;
         self
@@ -167,6 +226,8 @@ pub struct EntityData {
     pub collider: Option<Collider>,
     #[serde(default = "default_velocity")]
     pub velocity: Vec3,
+    #[serde(default = "default_velocity")]
+    pub angular_velocity: Vec3,
     #[serde(default = "default_restitution")]
     pub restitution: f32,
     #[serde(default)]
@@ -188,6 +249,7 @@ impl EntityData {
             spin: entity.spin,
             collider: entity.collider,
             velocity: entity.velocity,
+            angular_velocity: entity.angular_velocity,
             restitution: entity.restitution,
             lifetime: entity.lifetime,
             legacy_mesh_id: None,

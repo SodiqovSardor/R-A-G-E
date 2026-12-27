@@ -5,9 +5,9 @@ Rust with Vulkan (`ash`) and `winit`, deliberately limited to Wayland with no
 X11 fallback.
 
 It provides a working renderer, game loop, scene model, asset loader, optional
-audio and a sample game. The goal is a compact engine that a small team can
-read and change quickly during a jam, without an editor, GUI framework or heavy
-ECS dependency.
+audio, a small demo and a playable test game called Orb Rush. The goal is a
+compact engine that a small team can read and change quickly during a jam,
+without an editor, GUI framework or heavy ECS dependency.
 
 ## What it does
 
@@ -33,19 +33,32 @@ ECS dependency.
 - Plays music and sound effects through `rodio` when an audio device is
   available; otherwise logs warnings and runs silently. Sound effects can be
   cached in memory, and master volume and mute are supported.
-- Provides basic math/physics helpers: AABB, ray intersections, sphere tests
-  and gravity.
-- Includes a demo game demonstrating lights, fog, model loading, animated
-  entities, pause, scene save/load, cursor capture and audio.
+- Runs real 3D rigid-body physics with `oxijolt` (Jolt Physics 5.7): boxes,
+  spheres, capsules and static triangle meshes, real torque/inertia, friction,
+  restitution, damping, CCD, sensors/triggers, raycasts, fixed/point/hinge
+  constraints, sleeping stacks and quaternion orientation.
+- Keeps pure-math helpers for AABB, ray intersections, sphere tests and
+  gravity, which Orb Rush uses for its player controller.
+- Includes Orb Rush, a 60-second first-person arena test game, and a demo
+  game showing lights, fog, model loading, animated entities, pause, scene
+  save/load, cursor capture and audio.
+- Keeps the Wayland runner separate from the games. Add a new game file in
+  `src/games/` and select it from `src/main.rs`.
 
 ## Requirements
 
 - Linux with a Wayland compositor
 - Vulkan loader and a GPU with graphics and present queues
-- Rust toolchain with edition 2024 support (tested with Rust 1.100.1)
+- Rust toolchain with edition 2024 support (tested with Rust 1.100.1;
+  `oxijolt` requires Rust 1.88.0 or newer)
 - `glslc` from the Vulkan SDK or `shaderc`
 - System development packages: `pkg-config`, `libasound2-dev`, `libudev-dev`
   and `libxkbcommon-dev` (needed by audio/Wayland dependencies)
+- `oxijolt` 2.0.1 (`jolt-5.7.0`) uses its default `prebuilt` feature when
+  possible. On CPUs without AVX (or when using `JOLTC_PREBUILT=off`), a
+  native Jolt build needs CMake 3.20+, GCC/Clang and `libstdc++`. The
+  prebuilt Jolt archive for x86_64 uses AVX instructions; CPUs that only
+  support SSE4.2 must build Jolt from source.
 
 ## Build and run
 
@@ -57,10 +70,33 @@ Compile the shaders first. The executable reads
 cargo run --release
 ```
 
+On a CPU without AVX, build Jolt from source with the SSE4.2 toolchain file
+instead of the prebuilt archive:
+
+```sh
+JOLTC_PREBUILT=off CMAKE_TOOLCHAIN_FILE="$PWD/cmake/jolt-no-avx.cmake" cargo build --release
+```
+
+`oxijolt` links Jolt and `joltc` statically into the `rage` executable; no
+extra Jolt `.so` file is needed in `dist/rage-linux-wayland/`. The only
+non-system runtime library added by physics is `libstdc++` (the standard C++
+runtime). `oxijolt` is licensed under MIT OR Apache-2.0; bundled
+Jolt Physics is MIT licensed (Copyright 2021 Jorrit Rouwe). There is no
+`THIRD_PARTY_LICENSES` file in this repository; see the crate and Jolt
+licenses for redistribution terms.
+
+Orb Rush starts by default. Select a game with `--game`:
+
+```sh
+cargo run --release -- --game orb-rush
+cargo run --release -- --game demo
+```
+
 For a debug build with Vulkan validation layers enabled when available:
 
 ```sh
 cargo run
+cargo run -- --game demo
 ```
 
 Run the unit tests:
@@ -81,8 +117,15 @@ packaged binary works from any working directory because asset and shader
 lookups check the executable directory after the working directory.
 
 The tests cover math helpers, fixed timestep behavior, input state, physics
-intersections, procedural meshes, texture generation, scene serialization,
-scene file round-trips, asset path resolution and GPU struct sizes.
+intersections, Jolt rigid-body behavior (off-center torque, sleeping stacks,
+point impulses, triggers without push-out, rotated raycasts, despawn cleanup,
+capsules/triangle meshes and constraints), quaternion transforms and rotated
+frustum bounds, old scene JSON defaults, procedural meshes, texture
+generation, HUD drawing, audio caching and mute, scene serialization, scene
+file round-trips, asset path resolution, GPU struct sizes, frustum culling,
+orthographic projection, draw sort keys, cache path selection, format/limit
+fallbacks, particle layout, pipeline cache encoding, game selection parsing
+and Orb Rush state transitions and reset logic.
 
 ## Shader compilation
 
@@ -107,13 +150,19 @@ a shader source changes.
 | `T` | Toggle pointer capture |
 | `R` | Rebuild the demo showcase |
 | `P` | Pause or resume world updates |
-| `F` | Spawn a bouncing dynamic cube ahead of the camera |
-| `E` | Raycast from the camera center and push dynamic hits |
+| `F` | Spawn a tumbling rigid-body cube ahead of the camera (CCD on) |
+| `E` | Jolt raycast from the camera center; punch dynamic hits at the exact hit point (real torque) |
+| `O` | Spawn a 3-layer pyramid of 14 rigid-body cubes (9 + 4 + 1) |
 | `F5` | Save scene JSON to `assets/scenes/demo_scene.json` |
 | `F9` | Load scene JSON from `assets/scenes/demo_scene.json` |
 | `M` | Toggle background music |
 | `N` | Play one-shot sound effect |
 | `V` | Toggle master audio mute |
+| `B` | Toggle bloom (0 or 4 mips) |
+| `L` | Cycle shadow resolution: 2048 -> 4096 -> off |
+| `[` / `]` | Decrease / increase exposure |
+| `K` | Spawn an HDR spark burst from GPU compute particles |
+| `I` | Toggle the 5120-instance shadowed cube stress field |
 | `Escape` | Exit |
 
 On focus loss the demo releases pointer capture and the engine clears held
@@ -122,9 +171,46 @@ input state.
 The demo scene contains a checkered floor, crates, a spinning center cube,
 colored orbs, the auto-discovered model from `assets/models/`, three point
 lights, fog and a moving camera. If `assets/scenes/demo_scene.json` exists at
-startup, it is loaded instead of building the showcase. The demo draws a HUD
-with the game badge, FPS, entity count, phase, last raycast hit, crosshair,
-key hints and a centered pause banner.
+startup, it is loaded instead of building the showcase. The demo owns a
+persistent `PhysicsWorld`; `R` and `F9` rebuild it cleanly, and expired
+lifetime entities are removed from Jolt. The HUD shows the game badge, FPS,
+entity count, particle/telemetry data, physics step time and body/awake
+counts, phase, last raycast hit, crosshair, key hints and a centered pause
+banner. `F` cubes and `O` pyramid cubes stay active until they settle and
+fall asleep; `E` applies an off-center impulse at the hit point so corner hits
+spin and flip bodies.
+
+## Orb Rush
+
+Orb Rush is a first-person arena game used to test the engine subsystems before
+the game jam. Collect 10 glowing orbs before the 60-second timer ends. Each orb
+touches the player sphere and uses a trigger collider. Zapped hazard cubes add
+score and extra time.
+
+The arena has a floor, walls, crates, a pedestal with the book GLB loaded via
+`Renderer::load_model`, moving point lights for the orbs, and patrolling hazard
+cubes. The `Menu` phase orbits the camera over the arena. `Playing` uses
+first-person movement, gravity and jumping. `Paused` releases pointer capture.
+`Victory` and `GameOver` stop movement and show the final score and time left.
+`R` or `Enter` resets the world, lights, timer, player and entities. Focus loss
+pauses a running game.
+
+| Input | Action |
+|-------|--------|
+| `Enter` | Start from the menu; play again after `Victory` or `GameOver` |
+| `W` `A` `S` `D` | Move |
+| Mouse | Look around (hold left mouse button when pointer lock is unavailable) |
+| `Space` | Jump |
+| `Left Click` / `E` | Raycast-zap a hazard cube for +5 score and +2 seconds |
+| `P` | Pause or resume |
+| `R` | Restart from `Paused`, `Victory` or `GameOver` |
+| `V` | Toggle master audio mute |
+| `B` | Toggle bloom (0 or 4 mips) |
+| `L` | Cycle shadow resolution: 2048 -> 4096 -> off |
+| `[` / `]` | Decrease / increase exposure |
+| `K` | Spawn an HDR spark burst from GPU compute particles |
+| `I` | Toggle the 5120-instance shadowed cube stress field |
+| `Escape` | Exit |
 
 ## Assets
 
@@ -172,6 +258,7 @@ Optional files:
 - `assets/audio/music.ogg` for background music (also supports wav, mp3 and
   flac through `rodio` features)
 - `assets/audio/select.wav` for the demo sound effect
+- `assets/audio/pickup.wav` and `assets/audio/hit.wav` for Orb Rush
 
 If no audio device can be opened or a file is missing/cannot be decoded, the
 engine logs a warning and continues silently.
@@ -298,13 +385,15 @@ depth to `[0, 1]`.
 | `src/scene/` | `World`, `Entity`, `Transform`, lights, environment settings, phases, timers, scene JSON |
 | `src/input/` | Keyboard, mouse and scroll state with per-frame pressed/released edges |
 | `src/audio/` | Optional `rodio` mixer, looping music and one-shot sound effects |
-| `src/physics/` | `Aabb`, `Ray`, `Sphere`, intersection helpers and gravity |
-| `src/main.rs` | Generic Wayland event loop and the `DemoGame` sample |
+| `src/physics/` | `Aabb`, `Ray`, `Sphere`, pure-math helpers, `PhysicsWorld` Jolt wrapper in `jolt.rs` |
+| `src/games/` | `demo.rs` (`DemoGame`), `orb_rush.rs` (`OrbRushGame`) and `--game` selection |
+| `src/main.rs` | Minimal Wayland `ApplicationHandler` runner and game selection |
 
 ### Game loop and API
 
-Implement `crate::core::Game` and run it through the event loop in
-`src/main.rs`:
+Implement `crate::core::Game`, add the game to `src/games/`, and select it in
+`src/main.rs`. The runner passes `--game <name>` from `std::env::args`; the
+default is `orb-rush` and `--game demo` runs `DemoGame`.
 
 ```rust
 pub trait Game {
@@ -332,26 +421,39 @@ requests another redraw.
 ### Rendering details
 
 - Vulkan `ash` with `ash-window`
-- Two render-target attachments: sRGB swapchain color and `D32_SFLOAT` depth
-- Five graphics pipelines sharing one render pass:
-  - opaque, back-face culled
-  - opaque, double-sided
-  - alpha blend, back-face culled, depth writes disabled
-  - alpha blend, double-sided, depth writes disabled
-  - HUD overlay, depth test and write disabled, alpha blending, no culling
-- Clockwise/counter-clockwise front-face testing uses
-  `FrontFace::COUNTER_CLOCKWISE`
-- Push constants are updated per draw; descriptor sets are rebound only when
-  the texture changes
-- Resize destroys and recreates swapchain, depth resources, framebuffers and
-  command buffers; `0x0` window extents are ignored cleanly
+- Two frames in flight with per-frame instance buffers, scene UBOs and
+  per-parity offscreen targets
+- Device-local meshes uploaded through a reusable staging buffer
+- Optional pipeline cache saved to the cache directory with a device UUID key
+- Output passes: shadow map -> HDR scene (sky, PBR, particles) -> bloom -> ACES
+  tone-mapped composite -> HUD overlay on the sRGB swapchain
+- glTF Cook-Torrance PBR with metallic/roughness, normal, emissive and
+  occlusion maps, plus alpha-mask specialization
+- Directional PCF shadow map at 2048, 4096 or off, with texel snapping
+- Procedural sky, `R16G16B16A16_SFLOAT` HDR target when supported, 0..5 bloom
+  mips and exposure control
+- Compute particles: double-buffered SSBOs, atomic compaction, indirect draw
+  and optional depth collision; computed in a Vulkan compute queue when present
+- Frustum culling, sorted opaque draws, draw batching and instancing through a
+  per-frame instance SSBO
+- Telemetry from the previous completed frame: FPS, frame time, draw calls,
+  culled entities, triangles and particle capacity/alive counts
+- Optional device features are enabled only when supported: sampler anisotropy,
+  fill mode non-solid, depth clamp and draw indirect first instance
+- Depth uses `D32_SFLOAT`, `D24_UNORM_S8_UINT` or `D16_UNORM` in that fallback
+  order; HDR prefers `R16G16B16A16_SFLOAT` and checks linear filtering
+- Swapchain image count clamp, composite alpha selection, MAILBOX preferred
+  with FIFO fallback, and graphics+compute queue preference
+- Five standard material pipelines plus shadow, sky, particle, fullscreen,
+  bloom downsample/upsample, post and HUD pipelines
+- Resize destroys and recreates surface-dependent targets, framebuffers,
+  descriptor sets and command buffers; `0x0` extents are ignored cleanly
 - Validation layer `VK_LAYER_KHRONOS_validation` is requested in debug builds
   when available and skipped with a warning when unavailable
 - Vulkan resources are destroyed in reverse dependency order after
   `device_wait_idle()` in `Drop`
 - Per-swapchain-image render-finished semaphores avoid binary semaphore reuse
   hazards during presentation
-- One frame in flight is used to keep synchronization simple
 
 ### World and scene helpers
 
@@ -366,27 +468,64 @@ requests another redraw.
   `Victory`
 - `update(dt)` advances entity spin only while the phase is `Playing`
 - `save_scene` / `load_scene` handle JSON files and create parent directories
-- `Timer` supports tick, pause, resume, reset, remaining time and progress
+- `Timer` supports tick, pause, resume, reset, `add_time`, remaining time and
+  progress
 
-### Physics helpers
+### Physics
 
-`src/physics/mod.rs` provides lightweight math only; there is no rigid-body
-simulation:
+`src/physics/jolt.rs` wraps `oxijolt` 2.0.1 (`jolt-5.7.0`) with a
+`PhysicsWorld` that maps `EntityId` to Jolt `BodyId` values. `src/physics/mod.rs`
+re-exports it and keeps the pure-math helpers used by Orb Rush.
+
+- `PhysicsWorld::sync_from_world` adds/removes bodies to match a `World`;
+  `register_entity` and `unregister_entity` manage single bodies.
+- `reset` creates a fresh Jolt world for `R`/`F9`; `Drop` tears down bodies,
+  constraints and the Jolt world cleanly. Each world has its own event
+  settings, so tests can create independent worlds in parallel.
+- `step(world, fixed_dt, gravity)` advances Jolt, writes positions,
+  quaternions, linear velocity and angular velocity back to entities, and
+  returns `CollisionEvent`s. Triggers/sensors report `is_trigger: true`
+  without physical push-out. A non-complete `StepReport` logs a throttled
+  warning. `last_step_ms`, `body_count` and `active_body_count` feed the HUD.
+- Layers are `Static`, `Dynamic` and `Trigger`. Dynamic bodies collide with
+  static and dynamic bodies; triggers overlap all layers as sensors.
+- `Collider` supports `Box`, `Sphere` and `Capsule` shapes, plus static
+  `add_static_triangle_mesh(vertices, triangles, ...)` for ramps and props.
+  Material fields are `mass`, `friction`, `restitution`, `linear_damping`,
+  `angular_damping` and `use_ccd` (Jolt linear-cast motion quality).
+- `apply_impulse(id, impulse)` and `apply_impulse_at_point(id, impulse,
+  world_point)` apply linear force or real off-center torque.
+- `raycast(&ray, max_distance, ignore)` uses Jolt queries against rotated
+  shapes, including sensors.
+- Constraint helpers: `create_fixed_constraint`, `create_point_constraint`
+  and `create_hinge_constraint` (with optional angle limits); remove them
+  with `remove_constraint(handle)`. Removing an entity removes its
+  constraints first.
+- Bad poses/shapes (non-finite values, zero scale, zero-length quaternions,
+  dimensions outside `oxijolt::limits`) are logged and skipped safely.
+  Quaternion orientation lives on `Transform.orientation`; rendering and
+  frustum culling use it when set, falling back to Euler `rotation`.
+
+Pure-math compatibility helpers in `src/physics/mod.rs`:
 
 - `Aabb` construction, point containment, intersection, expansion, union,
   translation and transform
 - `Ray` point-at and intersections with AABB and sphere
 - `Sphere` containment and AABB intersection
 - `apply_gravity` for simple velocity integration
+- `raycast_world`, `resolve_sphere_against_statics` and `collider_world_*`
+- `step_physics` is a compatibility shim that creates a temporary
+  `PhysicsWorld` and steps it once; new game code should own a persistent
+  `PhysicsWorld` instead.
 
 ## Limitations
 
 - Wayland-only; there is no X11 fallback.
-- One frame in flight.
-- No skeletal animation, skinning, angular inertia or joint physics.
+- No skeletal animation or skinning; constraints are code-driven, with no
+  ragdoll or joint editor.
 - No per-triangle transparency sorting; blended entities are sorted
   back-to-front by entity position.
-- No shadow mapping or image-based lighting.
+- No image-based lighting, SSR or global illumination.
 - No GUI, editor or asset hot reload.
 - No audio streaming/playlist management beyond music and one-shot effects.
 - Fatal Vulkan/window initialization failures exit with an error message and

@@ -4,7 +4,7 @@ use winit::keyboard::KeyCode;
 
 use crate::core::window::{TitleUpdater, set_cursor_captured};
 use crate::core::{EngineContext, Game, asset_path};
-use crate::physics;
+use crate::physics::PhysicsWorld;
 use crate::renderer::{CUBE_MESH, PLANE_MESH, Renderer, SPHERE_MESH};
 use crate::scene::entity::{Collider, ColliderShape, Entity};
 use crate::scene::transform::Transform;
@@ -16,6 +16,7 @@ const SCENE_PATH: &str = "scenes/demo_scene.json";
 
 pub struct DemoGame {
     world: World,
+    physics: PhysicsWorld,
     captured: bool,
     title: TitleUpdater,
     showcase_ready: bool,
@@ -26,6 +27,7 @@ impl Default for DemoGame {
     fn default() -> Self {
         Self {
             world: World::new(),
+            physics: PhysicsWorld::new(),
             captured: false,
             title: TitleUpdater::default(),
             showcase_ready: false,
@@ -56,6 +58,7 @@ impl DemoGame {
                 is_static: true,
                 is_trigger: false,
                 use_gravity: false,
+                ..Collider::default()
             }),
         );
 
@@ -95,6 +98,7 @@ impl DemoGame {
                         is_static: true,
                         is_trigger: false,
                         use_gravity: false,
+                        ..Collider::default()
                     }),
                 );
             }
@@ -140,6 +144,7 @@ impl DemoGame {
                     is_static: true,
                     is_trigger: true,
                     use_gravity: false,
+                    ..Collider::default()
                 }),
             );
         }
@@ -195,6 +200,79 @@ impl DemoGame {
 
     fn reload_showcase(&mut self, renderer: &Renderer) {
         self.world = Self::build_showcase(renderer);
+        self.physics.reset();
+        self.physics.sync_from_world(&self.world);
+    }
+
+    fn spawn_stack(&mut self) {
+        // Replace any previous pyramid so repeated presses do not overlap bodies.
+        let old_stack: Vec<crate::scene::entity::EntityId> = self
+            .world
+            .entities()
+            .iter()
+            .filter(|entity| entity.tag == "stack")
+            .map(|entity| entity.id)
+            .collect();
+        for id in old_stack {
+            self.physics.unregister_entity(id);
+            self.world.despawn(id);
+        }
+
+        let palette = [
+            [0.90, 0.35, 0.32, 1.0],
+            [0.95, 0.70, 0.28, 1.0],
+            [0.35, 0.78, 0.62, 1.0],
+            [0.32, 0.58, 0.92, 1.0],
+            [0.72, 0.42, 0.88, 1.0],
+        ];
+        let cube_scale = 0.6;
+        let spacing = 0.63;
+        let floor_top = -1.0;
+        let mut index = 0usize;
+        // 3-layer pyramid: 3x3 (9) + 2x2 (4) + 1 = 14 cubes.
+        let layers: [(i32, f32); 3] = [(3, 0.0), (2, 1.0), (1, 2.0)];
+        for (layer, (count, layer_y)) in layers.into_iter().enumerate() {
+            let half = (count - 1) as f32 * 0.5;
+            for gx in 0..count {
+                for gz in 0..count {
+                    let x = (gx as f32 - half) * spacing;
+                    let z = (gz as f32 - half) * spacing;
+                    let y = floor_top + cube_scale * 0.5 + layer_y * cube_scale;
+                    let color = palette[(index + layer) % palette.len()];
+                    self.world.spawn_entity(
+                        Entity::new(
+                            Transform::from_translation_rotation_scale(
+                                Vec3::new(x, y, z),
+                                Vec3::ZERO,
+                                Vec3::splat(cube_scale),
+                            ),
+                            CUBE_MESH,
+                        )
+                        .with_name(format!("stack_{layer}_{index}"))
+                        .with_tag("stack")
+                        .with_tint(color)
+                        .with_collider(Collider {
+                            shape: ColliderShape::Box {
+                                half_extents: [0.5, 0.5, 0.5],
+                                offset: [0.0, 0.0, 0.0],
+                            },
+                            is_static: false,
+                            is_trigger: false,
+                            use_gravity: true,
+                            mass: 1.0,
+                            friction: 0.65,
+                            restitution: 0.0,
+                            linear_damping: 0.05,
+                            angular_damping: 0.1,
+                            use_ccd: false,
+                        }),
+                    );
+                    index += 1;
+                }
+            }
+        }
+        self.physics.sync_from_world(&self.world);
+        println!("Spawned physics stack ({} cubes)", index);
     }
 
     fn release_cursor(&mut self, ctx: &mut EngineContext) {
@@ -229,6 +307,9 @@ impl Game for DemoGame {
             self.showcase_ready = true;
         }
 
+        self.physics.reset();
+        self.physics.sync_from_world(&self.world);
+
         ctx.audio.preload_sfx(SFX_PATH);
         let music_path = asset_path(MUSIC_PATH);
         if music_path.exists() {
@@ -239,7 +320,22 @@ impl Game for DemoGame {
     fn fixed_update(&mut self, _ctx: &mut EngineContext, fixed_dt: f32) {
         if self.world.phase == GamePhase::Playing {
             let gravity = self.world.environment.gravity;
-            let _events = physics::step_physics(&mut self.world, fixed_dt, gravity);
+            let events = self.physics.step(&mut self.world, fixed_dt, gravity);
+            for event in events {
+                if event.is_trigger {
+                    let a = self
+                        .world
+                        .entity_by_id(event.a)
+                        .map(|entity| entity.name.clone())
+                        .unwrap_or_else(|| "?".to_string());
+                    let b = self
+                        .world
+                        .entity_by_id(event.b)
+                        .map(|entity| entity.name.clone())
+                        .unwrap_or_else(|| "?".to_string());
+                    println!("Trigger overlap: {a} + {b}");
+                }
+            }
         }
     }
 
@@ -293,44 +389,57 @@ impl Game for DemoGame {
                     is_static: false,
                     is_trigger: false,
                     use_gravity: true,
+                    mass: 1.0,
+                    friction: 0.5,
+                    restitution: 0.35,
+                    linear_damping: 0.05,
+                    angular_damping: 0.08,
+                    use_ccd: true,
                 })
-                .with_velocity(forward * 2.0)
-                .with_restitution(0.45)
+                .with_velocity(forward * 2.4)
+                .with_angular_velocity(Vec3::new(2.8, 1.9, 0.7))
+                .with_restitution(0.35)
                 .with_lifetime(Some(20.0)),
             );
         }
 
         if ctx.input.key_pressed(KeyCode::KeyE) {
+            self.physics.sync_from_world(&self.world);
             let ray = ctx.renderer.camera().center_ray();
-            match physics::raycast_world(&self.world, &ray, 60.0, None) {
+            match self.physics.raycast(&ray, 60.0, None) {
                 Some(hit) => {
                     let name = self
                         .world
                         .entity_by_id(hit.entity_id)
                         .map(|entity| entity.name.clone())
                         .unwrap_or_default();
-                    println!("Raycast hit {name:?} at distance {:.2}", hit.distance);
+                    println!(
+                        "Raycast hit {name:?} at {:.2}m ({:.2}, {:.2}, {:.2})",
+                        hit.distance, hit.point.x, hit.point.y, hit.point.z
+                    );
                     self.last_hit = if name.is_empty() {
                         format!("unnamed @ {:.1}m", hit.distance)
                     } else {
                         format!("{name} @ {:.1}m", hit.distance)
                     };
                     let forward = ctx.renderer.camera().forward();
-                    if let Some(entity) = self.world.entity_by_id_mut(hit.entity_id) {
-                        let is_dynamic = entity
-                            .collider
-                            .map(|collider| !collider.is_static && !collider.is_trigger)
-                            .unwrap_or(false);
-                        if is_dynamic {
-                            entity.velocity += Vec3::Y * 4.0 + forward * 2.5;
-                        }
-                    }
+                    // Push at the exact hit point so a corner hit produces real torque.
+                    let impulse = forward * 9.0 + Vec3::Y * 2.2;
+                    let _ = self.physics.apply_impulse_at_point(
+                        hit.entity_id,
+                        impulse,
+                        hit.point,
+                    );
                 }
                 None => {
                     self.last_hit = "none".to_string();
                     println!("Raycast hit nothing");
                 }
             }
+        }
+
+        if ctx.input.key_pressed(KeyCode::KeyO) {
+            self.spawn_stack();
         }
 
         if ctx.input.key_pressed(KeyCode::F5) {
@@ -352,6 +461,8 @@ impl Game for DemoGame {
                 }) {
                     Ok(world) => {
                         self.world = world;
+                        self.physics.reset();
+                        self.physics.sync_from_world(&self.world);
                         println!("Loaded scene {}", scene_path.display());
                     }
                     Err(err) => eprintln!("Warning: {err}"),
@@ -445,6 +556,9 @@ impl Game for DemoGame {
         let telemetry = ctx.renderer.telemetry();
         let stress_on = ctx.renderer.stress_field_enabled();
         let frame_ms = ctx.time.dt * 1000.0;
+        let phys_ms = self.physics.last_step_ms;
+        let phys_bodies = self.physics.body_count();
+        let phys_active = self.physics.active_body_count();
 
         {
             let hud = ctx.renderer.hud_mut();
@@ -494,6 +608,16 @@ impl Game for DemoGame {
                     if stress_on { "ON" } else { "OFF" }
                 ),
             );
+            hud.text_shadow(
+                16.0,
+                84.0,
+                1.0,
+                muted_text,
+                &format!(
+                    "PHYS {:.2}ms  BODIES {}  ACTIVE {}",
+                    phys_ms, phys_bodies, phys_active
+                ),
+            );
             let phase_text = match phase {
                 GamePhase::Menu => "MENU",
                 GamePhase::Playing => "PLAYING",
@@ -506,10 +630,10 @@ impl Game for DemoGame {
                 GamePhase::Paused => [1.0, 0.78, 0.32, 1.0],
                 _ => [0.9, 0.9, 0.95, 1.0],
             };
-            hud.text_shadow(16.0, 86.0, 1.0, phase_color, phase_text);
-            hud.text_shadow(16.0, 98.0, 1.0, muted_text, &format!("HIT {}", hit_text));
+            hud.text_shadow(16.0, 98.0, 1.0, phase_color, phase_text);
+            hud.text_shadow(16.0, 110.0, 1.0, muted_text, &format!("HIT {}", hit_text));
             if muted {
-                hud.text_shadow(16.0, 110.0, 1.0, [1.0, 0.45, 0.45, 1.0], "AUDIO MUTED");
+                hud.text_shadow(16.0, 122.0, 1.0, [1.0, 0.45, 0.45, 1.0], "AUDIO MUTED");
             }
 
             // Center crosshair while playing.
@@ -524,14 +648,14 @@ impl Game for DemoGame {
                 sh - 36.0,
                 1.0,
                 [0.82, 0.86, 0.94, 0.95],
-                "WASD move  T mouse  P pause  F spawn  E ray  V mute  R reset  F5/F9 save/load",
+                "WASD move  T mouse  P pause  F spawn  E punch  O stack  V mute  R reset",
             );
             hud.text(
                 14.0,
                 sh - 22.0,
                 1.0,
                 [0.82, 0.86, 0.94, 0.95],
-                "B bloom  L shadows  [ ] exposure  K spark burst  I instanced stress",
+                "F5/F9 save/load  B bloom  L shadows  [ ] exposure  K spark  I stress",
             );
 
             // Centered translucent pause banner.

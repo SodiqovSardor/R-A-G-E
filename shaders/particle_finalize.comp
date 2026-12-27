@@ -1,0 +1,28 @@
+#version 450
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 3) buffer IndirectCommand {
+    uint vertex_count;
+    uint instance_count;
+    uint first_vertex;
+    uint first_instance;
+} indirect_buf;
+
+layout(std430, set = 0, binding = 5) buffer Counters {
+    uint alive_counter;
+} counter_buf;
+
+layout(std430, set = 0, binding = 6) buffer Readback {
+    uint alive_count;
+} readback_buf;
+
+void main() {
+    uint alive = counter_buf.alive_counter;
+    readback_buf.alive_count = alive;
+    indirect_buf.vertex_count = 6u;
+    indirect_buf.instance_count = alive;
+    indirect_buf.first_vertex = 0u;
+    indirect_buf.first_instance = 0u;
+    counter_buf.alive_counter = 0u;
+}

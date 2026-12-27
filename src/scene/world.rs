@@ -8,6 +8,18 @@ use crate::scene::entity::{
 };
 use crate::scene::transform::Transform;
 
+fn default_shadow_resolution() -> u32 {
+    2048
+}
+
+fn default_bloom_mip_count() -> u32 {
+    4
+}
+
+fn default_exposure() -> f32 {
+    1.0
+}
+
 /// Lighting, atmosphere and gravity settings attached to a [`World`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EnvironmentSettings {
@@ -22,6 +34,15 @@ pub struct EnvironmentSettings {
     pub fog_start: f32,
     pub fog_end: f32,
     pub gravity: f32,
+    /// Depth-only directional shadow map resolution. 0 disables shadows.
+    #[serde(default = "default_shadow_resolution")]
+    pub shadow_resolution: u32,
+    /// Progressive bloom chain mip count in `0..=5`.
+    #[serde(default = "default_bloom_mip_count")]
+    pub bloom_mip_count: u32,
+    /// HDR exposure multiplier applied by the tone-map pass.
+    #[serde(default = "default_exposure")]
+    pub exposure: f32,
 }
 
 impl Default for EnvironmentSettings {
@@ -38,6 +59,9 @@ impl Default for EnvironmentSettings {
             fog_start: 14.0,
             fog_end: 46.0,
             gravity: 9.8,
+            shadow_resolution: default_shadow_resolution(),
+            bloom_mip_count: default_bloom_mip_count(),
+            exposure: default_exposure(),
         }
     }
 }
@@ -135,6 +159,13 @@ impl Timer {
     pub fn reset(&mut self) {
         self.elapsed = 0.0;
         self.running = true;
+    }
+
+    /// Add extra time by extending the timer duration.
+    pub fn add_time(&mut self, seconds: f32) {
+        if seconds.is_finite() && seconds > 0.0 {
+            self.duration += seconds;
+        }
     }
 
     pub fn pause(&mut self) {
@@ -354,6 +385,7 @@ impl World {
                 .with_spin(entity_data.spin);
             entity.collider = entity_data.collider;
             entity.velocity = entity_data.velocity;
+            entity.angular_velocity = entity_data.angular_velocity;
             entity.restitution = entity_data.restitution;
             entity.lifetime = entity_data.lifetime;
             entity.id = world.allocate_entity_id();
@@ -430,6 +462,17 @@ mod tests {
         assert_eq!(timer.remaining(), 0.0);
         timer.reset();
         assert!(!timer.finished());
+    }
+
+    #[test]
+    fn timer_add_time_extends_remaining_time() {
+        let mut timer = Timer::new(60.0);
+        timer.tick(10.0);
+        timer.add_time(2.5);
+        assert!((timer.remaining() - 52.5).abs() < 1e-5);
+        timer.add_time(-5.0);
+        timer.add_time(f32::NAN);
+        assert!((timer.duration - 62.5).abs() < 1e-5);
     }
 
     #[test]
@@ -554,6 +597,23 @@ mod tests {
                     "tint": [1.0, 1.0, 1.0, 1.0],
                     "visible": true,
                     "spin": [0.0, 0.0, 0.0]
+                },
+                {
+                    "name": "old_body",
+                    "transform": {
+                        "position": [2.0, 1.0, 0.0],
+                        "rotation": [0.0, 0.0, 0.0],
+                        "scale": [1.0, 1.0, 1.0]
+                    },
+                    "mesh_key": "builtin:cube",
+                    "velocity": [0.0, -1.0, 0.0],
+                    "restitution": 0.2,
+                    "collider": {
+                        "shape": {"Box": {"half_extents": [0.5, 0.5, 0.5], "offset": [0.0, 0.0, 0.0]}},
+                        "is_static": false,
+                        "is_trigger": false,
+                        "use_gravity": true
+                    }
                 }
             ]
         }"#;
@@ -564,6 +624,17 @@ mod tests {
         assert_eq!(data.entities[0].velocity, Vec3::ZERO);
         assert_eq!(data.entities[0].restitution, 0.0);
         assert_eq!(data.entities[0].lifetime, None);
+        assert_eq!(data.entities[0].angular_velocity, Vec3::ZERO);
+        assert_eq!(data.entities[0].transform.orientation, None);
+        let legacy_collider = data.entities[1].collider.expect("old collider JSON");
+        assert_eq!(legacy_collider.mass, 1.0);
+        assert_eq!(legacy_collider.friction, 0.5);
+        assert_eq!(legacy_collider.restitution, 0.0);
+        assert_eq!(legacy_collider.linear_damping, 0.05);
+        assert_eq!(legacy_collider.angular_damping, 0.05);
+        assert!(!legacy_collider.use_ccd);
+        assert_eq!(data.entities[1].angular_velocity, Vec3::ZERO);
+        assert_eq!(data.entities[1].transform.orientation, None);
         let world = World::from_scene_data(data);
         assert_eq!(world.entities()[0].mesh_id, 1);
         assert_eq!(world.entities()[0].tag, "");
@@ -571,6 +642,11 @@ mod tests {
         assert_eq!(world.entities()[0].velocity, Vec3::ZERO);
         assert_eq!(world.entities()[0].restitution, 0.0);
         assert_eq!(world.entities()[0].lifetime, None);
+        assert_eq!(world.entities()[0].transform.orientation, None);
+        assert_eq!(world.entities()[0].angular_velocity, Vec3::ZERO);
+        assert_eq!(world.entities()[1].angular_velocity, Vec3::ZERO);
+        assert_eq!(world.entities()[1].transform.orientation, None);
+        assert_eq!(world.entities()[1].collider, Some(legacy_collider));
     }
 
     #[test]

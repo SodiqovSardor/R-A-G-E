@@ -4,9 +4,7 @@ use ash::{
     vk,
 };
 
-use crate::renderer::buffers::find_memory_type;
-
-pub const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
+use crate::renderer::config::{choose_composite_alpha, choose_present_mode, clamp_image_count};
 
 pub fn choose_surface_format(
     surface_loader: &surface::Instance,
@@ -34,7 +32,32 @@ pub fn choose_surface_format(
                 .copied()
                 .find(|f| f.format == vk::Format::R8G8B8A8_SRGB)
         })
+        .or_else(|| formats.iter().copied().find(|f| is_srgb_format(f.format)))
         .unwrap_or(formats[0])
+}
+
+pub fn is_srgb_format(format: vk::Format) -> bool {
+    matches!(
+        format,
+        vk::Format::R8_SRGB
+            | vk::Format::R8G8_SRGB
+            | vk::Format::R8G8B8_SRGB
+            | vk::Format::B8G8R8_SRGB
+            | vk::Format::R8G8B8A8_SRGB
+            | vk::Format::B8G8R8A8_SRGB
+            | vk::Format::A8B8G8R8_SRGB_PACK32
+            | vk::Format::BC1_RGB_SRGB_BLOCK
+            | vk::Format::BC1_RGBA_SRGB_BLOCK
+            | vk::Format::BC2_SRGB_BLOCK
+            | vk::Format::BC3_SRGB_BLOCK
+            | vk::Format::BC7_SRGB_BLOCK
+            | vk::Format::ASTC_4X4_SRGB_BLOCK
+            | vk::Format::ASTC_5X4_SRGB_BLOCK
+            | vk::Format::ASTC_6X5_SRGB_BLOCK
+            | vk::Format::ASTC_8X8_SRGB_BLOCK
+            | vk::Format::ETC2_R8G8B8_SRGB_BLOCK
+            | vk::Format::ETC2_R8G8B8A8_SRGB_BLOCK
+    )
 }
 
 pub struct Swapchain {
@@ -42,11 +65,9 @@ pub struct Swapchain {
     pub handle: vk::SwapchainKHR,
     pub images: Vec<vk::Image>,
     pub views: Vec<vk::ImageView>,
-    pub depth_image: vk::Image,
-    pub depth_memory: vk::DeviceMemory,
-    pub depth_view: vk::ImageView,
     pub framebuffers: Vec<vk::Framebuffer>,
     pub extent: vk::Extent2D,
+    pub format: vk::Format,
 }
 
 impl Swapchain {
@@ -83,11 +104,14 @@ impl Swapchain {
                 requested
             };
 
-            let mut image_count = caps.min_image_count.saturating_add(1);
-            if caps.max_image_count > 0 && image_count > caps.max_image_count {
-                image_count = caps.max_image_count;
-            }
-            image_count = image_count.max(1);
+            let wanted = caps.min_image_count.saturating_add(1);
+            let image_count = clamp_image_count(caps.min_image_count, caps.max_image_count, wanted);
+
+            let present_modes = surface_loader
+                .get_physical_device_surface_present_modes(physical_device, surface)
+                .unwrap_or_default();
+            let present_mode = choose_present_mode(&present_modes);
+            let composite_alpha = choose_composite_alpha(caps.supported_composite_alpha);
 
             let loader = khr_swapchain::Device::new(instance, device);
 
@@ -101,8 +125,8 @@ impl Swapchain {
                 .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
                 .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
                 .pre_transform(caps.current_transform)
-                .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
-                .present_mode(vk::PresentModeKHR::FIFO)
+                .composite_alpha(composite_alpha)
+                .present_mode(present_mode)
                 .clipped(true)
                 .old_swapchain(old_swapchain);
 
@@ -133,54 +157,10 @@ impl Swapchain {
                 })
                 .collect::<Vec<_>>();
 
-            let depth_info = vk::ImageCreateInfo::default()
-                .image_type(vk::ImageType::TYPE_2D)
-                .format(DEPTH_FORMAT)
-                .extent(vk::Extent3D {
-                    width: extent.width,
-                    height: extent.height,
-                    depth: 1,
-                })
-                .mip_levels(1)
-                .array_layers(1)
-                .samples(vk::SampleCountFlags::TYPE_1)
-                .tiling(vk::ImageTiling::OPTIMAL)
-                .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
-                .sharing_mode(vk::SharingMode::EXCLUSIVE)
-                .initial_layout(vk::ImageLayout::UNDEFINED);
-            let depth_image = device.create_image(&depth_info, None).unwrap();
-
-            let depth_req = device.get_image_memory_requirements(depth_image);
-            let memory_type = find_memory_type(
-                &instance.get_physical_device_memory_properties(physical_device),
-                depth_req.memory_type_bits,
-                vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            );
-            let alloc_info = vk::MemoryAllocateInfo::default()
-                .allocation_size(depth_req.size)
-                .memory_type_index(memory_type);
-            let depth_memory = device.allocate_memory(&alloc_info, None).unwrap();
-            device
-                .bind_image_memory(depth_image, depth_memory, 0)
-                .unwrap();
-
-            let depth_range = vk::ImageSubresourceRange::default()
-                .aspect_mask(vk::ImageAspectFlags::DEPTH)
-                .base_mip_level(0)
-                .level_count(1)
-                .base_array_layer(0)
-                .layer_count(1);
-            let depth_view_info = vk::ImageViewCreateInfo::default()
-                .image(depth_image)
-                .view_type(vk::ImageViewType::TYPE_2D)
-                .format(DEPTH_FORMAT)
-                .subresource_range(depth_range);
-            let depth_view = device.create_image_view(&depth_view_info, None).unwrap();
-
             let framebuffers = views
                 .iter()
                 .map(|&view| {
-                    let attachments = [view, depth_view];
+                    let attachments = [view];
                     let fb_info = vk::FramebufferCreateInfo::default()
                         .render_pass(render_pass)
                         .attachments(&attachments)
@@ -196,11 +176,9 @@ impl Swapchain {
                 handle,
                 images,
                 views,
-                depth_image,
-                depth_memory,
-                depth_view,
                 framebuffers,
                 extent,
+                format: format.format,
             }
         }
     }
@@ -210,9 +188,6 @@ impl Swapchain {
             for framebuffer in &self.framebuffers {
                 device.destroy_framebuffer(*framebuffer, None);
             }
-            device.destroy_image_view(self.depth_view, None);
-            device.destroy_image(self.depth_image, None);
-            device.free_memory(self.depth_memory, None);
             for view in &self.views {
                 device.destroy_image_view(*view, None);
             }

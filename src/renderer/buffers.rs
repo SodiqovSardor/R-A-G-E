@@ -225,6 +225,12 @@ pub fn find_memory_type(
             return i as u32;
         }
     }
+    // Fall back to any memory type in the allowed set.
+    for (i, _) in properties.memory_types.iter().enumerate() {
+        if (type_filter & (1 << i)) != 0 {
+            return i as u32;
+        }
+    }
     panic!("Failed to find suitable Vulkan memory type");
 }
 
@@ -298,6 +304,42 @@ impl GpuBuffer {
         }
     }
 
+    /// Allocate a device-local buffer (no host mapping). Fill it through a
+    /// [`StagingBuffer`].
+    pub unsafe fn new_device_local(
+        device: &Device,
+        instance: &Instance,
+        physical_device: vk::PhysicalDevice,
+        size: vk::DeviceSize,
+        usage: vk::BufferUsageFlags,
+    ) -> Self {
+        unsafe {
+            let size = size.max(1);
+            let buffer_info = vk::BufferCreateInfo::default()
+                .size(size)
+                .usage(usage)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            let buffer = device.create_buffer(&buffer_info, None).unwrap();
+            let requirements = device.get_buffer_memory_requirements(buffer);
+            let memory_type = find_memory_type(
+                &instance.get_physical_device_memory_properties(physical_device),
+                requirements.memory_type_bits,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            );
+            let alloc_info = vk::MemoryAllocateInfo::default()
+                .allocation_size(requirements.size)
+                .memory_type_index(memory_type);
+            let memory = device.allocate_memory(&alloc_info, None).unwrap();
+            device.bind_buffer_memory(buffer, memory, 0).unwrap();
+            Self {
+                buffer,
+                memory,
+                size,
+                mapped_ptr: None,
+            }
+        }
+    }
+
     /// Create a host-visible, persistently mapped buffer with the given usage.
     pub unsafe fn new_mapped(
         device: &Device,
@@ -350,6 +392,21 @@ impl GpuBuffer {
             unsafe {
                 std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, len);
             }
+        }
+    }
+
+    /// Read a little-endian `u32` from the mapped buffer (host-visible data
+    /// only). Used for non-stalling telemetry readback.
+    pub fn read_u32(&self, byte_offset: usize) -> u32 {
+        let Some(ptr) = self.mapped_ptr else {
+            return 0;
+        };
+        if byte_offset + 4 > self.size as usize {
+            return 0;
+        }
+        unsafe {
+            let bytes = ptr.add(byte_offset);
+            u32::from_le_bytes([*bytes, *bytes.add(1), *bytes.add(2), *bytes.add(3)])
         }
     }
 
@@ -439,6 +496,118 @@ pub unsafe fn end_single_time_commands(
     }
 }
 
+/// Reusable host-visible staging buffer for device-local uploads.
+pub struct StagingBuffer {
+    buffer: GpuBuffer,
+}
+
+impl StagingBuffer {
+    pub unsafe fn new(
+        device: &Device,
+        instance: &Instance,
+        physical_device: vk::PhysicalDevice,
+        capacity: vk::DeviceSize,
+    ) -> Self {
+        unsafe {
+            let buffer = GpuBuffer::new_mapped(
+                device,
+                instance,
+                physical_device,
+                capacity.max(64),
+                vk::BufferUsageFlags::TRANSFER_SRC,
+            );
+            Self { buffer }
+        }
+    }
+
+    pub unsafe fn ensure_capacity(
+        &mut self,
+        device: &Device,
+        instance: &Instance,
+        physical_device: vk::PhysicalDevice,
+        needed: vk::DeviceSize,
+    ) {
+        unsafe {
+            if needed > self.buffer.size {
+                let new_size = needed.next_power_of_two().max(64);
+                self.buffer.destroy(device);
+                self.buffer = GpuBuffer::new_mapped(
+                    device,
+                    instance,
+                    physical_device,
+                    new_size,
+                    vk::BufferUsageFlags::TRANSFER_SRC,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn upload_to_buffer(
+        &mut self,
+        device: &Device,
+        instance: &Instance,
+        physical_device: vk::PhysicalDevice,
+        queue: vk::Queue,
+        command_pool: vk::CommandPool,
+        data: &[u8],
+        dst_buffer: vk::Buffer,
+        dst_offset: vk::DeviceSize,
+    ) -> Result<(), String> {
+        unsafe {
+            if data.is_empty() {
+                return Ok(());
+            }
+            let size = data.len() as vk::DeviceSize;
+            self.ensure_capacity(device, instance, physical_device, size);
+            self.buffer.write(data);
+
+            let command_buffer = begin_single_time_commands(device, command_pool)?;
+            let region = vk::BufferCopy::default()
+                .src_offset(0)
+                .dst_offset(dst_offset)
+                .size(size);
+            device.cmd_copy_buffer(
+                command_buffer,
+                self.buffer.buffer,
+                dst_buffer,
+                std::slice::from_ref(&region),
+            );
+            let barrier = vk::BufferMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(
+                    vk::AccessFlags::VERTEX_ATTRIBUTE_READ
+                        | vk::AccessFlags::INDEX_READ
+                        | vk::AccessFlags::SHADER_READ
+                        | vk::AccessFlags::INDIRECT_COMMAND_READ,
+                )
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(dst_buffer)
+                .offset(dst_offset)
+                .size(size);
+            device.cmd_pipeline_barrier(
+                command_buffer,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::VERTEX_INPUT
+                    | vk::PipelineStageFlags::COMPUTE_SHADER
+                    | vk::PipelineStageFlags::DRAW_INDIRECT,
+                vk::DependencyFlags::empty(),
+                &[],
+                std::slice::from_ref(&barrier),
+                &[],
+            );
+            end_single_time_commands(device, command_pool, queue, command_buffer)
+        }
+    }
+
+    pub unsafe fn destroy(&self, device: &Device) {
+        unsafe {
+            self.buffer.destroy(device);
+        }
+    }
+}
+
 pub struct GpuMesh {
     pub vertex_buffer: GpuBuffer,
     pub index_buffer: GpuBuffer,
@@ -447,12 +616,16 @@ pub struct GpuMesh {
 }
 
 impl GpuMesh {
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn from_data(
         device: &Device,
         instance: &Instance,
         physical_device: vk::PhysicalDevice,
+        queue: vk::Queue,
+        command_pool: vk::CommandPool,
+        staging: &mut StagingBuffer,
         data: &MeshData,
-    ) -> Self {
+    ) -> Result<Self, String> {
         unsafe {
             let vertex_bytes = std::slice::from_raw_parts(
                 data.vertices.as_ptr() as *const u8,
@@ -462,26 +635,54 @@ impl GpuMesh {
                 data.indices.as_ptr() as *const u8,
                 data.indices.len() * std::mem::size_of::<u32>(),
             );
-            let vertex_buffer = GpuBuffer::new(
+            let vertex_buffer = GpuBuffer::new_device_local(
                 device,
                 instance,
                 physical_device,
+                vertex_bytes.len() as vk::DeviceSize,
+                vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            );
+            let index_buffer = GpuBuffer::new_device_local(
+                device,
+                instance,
+                physical_device,
+                index_bytes.len() as vk::DeviceSize,
+                vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            );
+            if let Err(err) = staging.upload_to_buffer(
+                device,
+                instance,
+                physical_device,
+                queue,
+                command_pool,
                 vertex_bytes,
-                vk::BufferUsageFlags::VERTEX_BUFFER,
-            );
-            let index_buffer = GpuBuffer::new(
+                vertex_buffer.buffer,
+                0,
+            ) {
+                vertex_buffer.destroy(device);
+                index_buffer.destroy(device);
+                return Err(err);
+            }
+            if let Err(err) = staging.upload_to_buffer(
                 device,
                 instance,
                 physical_device,
+                queue,
+                command_pool,
                 index_bytes,
-                vk::BufferUsageFlags::INDEX_BUFFER,
-            );
-            Self {
+                index_buffer.buffer,
+                0,
+            ) {
+                vertex_buffer.destroy(device);
+                index_buffer.destroy(device);
+                return Err(err);
+            }
+            Ok(Self {
                 vertex_buffer,
                 index_buffer,
                 index_count: data.indices.len() as u32,
                 local_bounds: compute_aabb(&data.vertices),
-            }
+            })
         }
     }
 

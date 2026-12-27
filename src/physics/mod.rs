@@ -3,6 +3,10 @@ use glam::{Mat4, Vec3};
 use crate::scene::entity::{ColliderShape, Entity, EntityId};
 use crate::scene::world::World;
 
+mod jolt;
+#[allow(unused_imports)]
+pub use jolt::{ConstraintHandle, PhysicsWorld};
+
 /// Axis-aligned bounding box used for visibility, picking and simple collision.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Aabb {
@@ -344,6 +348,26 @@ pub fn entity_world_shape(entity: &Entity) -> Option<WorldColliderShape> {
                 world_radius,
             )))
         }
+        ColliderShape::Capsule {
+            half_height,
+            radius,
+            offset,
+        } => {
+            let model = entity.transform.model_matrix();
+            let center = model.transform_point3(Vec3::from_array(offset));
+            let scale = entity.transform.scale.abs();
+            let world_radius = radius.abs() * scale.x.max(scale.z);
+            let world_half = half_height.abs() * scale.y;
+            // Pure-math fallback: a conservative box around the capsule.
+            let half = Vec3::new(
+                world_radius,
+                world_half + world_radius,
+                world_radius,
+            );
+            Some(WorldColliderShape::Box(Aabb::from_center_half_extents(
+                center, half,
+            )))
+        }
     }
 }
 
@@ -383,152 +407,17 @@ pub struct RayHit {
     pub normal: Vec3,
 }
 
-fn shape_contact(a: WorldColliderShape, b: WorldColliderShape) -> Option<(Vec3, f32)> {
-    let push = match (a, b) {
-        (WorldColliderShape::Box(aabb_a), WorldColliderShape::Box(aabb_b)) => {
-            aabb_a.minimum_translation_vector(&aabb_b)?
-        }
-        (WorldColliderShape::Sphere(sphere_a), WorldColliderShape::Box(aabb_b)) => {
-            sphere_a.resolve_against_aabb(&aabb_b)?
-        }
-        (WorldColliderShape::Box(aabb_a), WorldColliderShape::Sphere(sphere_b)) => {
-            -sphere_b.resolve_against_aabb(&aabb_a)?
-        }
-        (WorldColliderShape::Sphere(sphere_a), WorldColliderShape::Sphere(sphere_b)) => {
-            sphere_a.resolve_against_sphere(&sphere_b)?
-        }
-    };
-    let penetration = push.length();
-    if penetration <= 0.0 || !penetration.is_finite() {
-        return None;
-    }
-    Some((push / penetration, penetration))
-}
-
-#[derive(Clone, Copy)]
-struct PhysicsBody {
-    index: usize,
-    id: EntityId,
-    shape: WorldColliderShape,
-    is_static: bool,
-    is_trigger: bool,
-}
-
-/// Advance simple rigid bodies, resolve solid collisions, and report contacts.
+/// Compatibility entry point for callers that keep physics state in a
+/// [`World`] without owning a [`PhysicsWorld`]. It builds a temporary Jolt
+/// world, steps one fixed step, writes poses and velocities back, and returns
+/// the new contact events. New game code should own a persistent
+/// [`PhysicsWorld`] instead.
 pub fn step_physics(world: &mut World, fixed_dt: f32, gravity: f32) -> Vec<CollisionEvent> {
-    let dt = fixed_dt.max(0.0);
-    if dt <= 0.0 {
+    let mut physics = PhysicsWorld::new();
+    if !physics.is_available() {
         return Vec::new();
     }
-
-    for entity in &mut world.entities {
-        let Some(collider) = entity.collider else {
-            continue;
-        };
-        if collider.is_static {
-            continue;
-        }
-        if collider.use_gravity {
-            apply_gravity(
-                &mut entity.transform.position,
-                &mut entity.velocity,
-                gravity,
-                dt,
-            );
-        } else {
-            entity.transform.position += entity.velocity * dt;
-        }
-    }
-
-    let bodies: Vec<PhysicsBody> = world
-        .entities
-        .iter()
-        .enumerate()
-        .filter_map(|(index, entity)| {
-            let collider = entity.collider?;
-            let shape = entity_world_shape(entity)?;
-            Some(PhysicsBody {
-                index,
-                id: entity.id,
-                shape,
-                is_static: collider.is_static,
-                is_trigger: collider.is_trigger,
-            })
-        })
-        .collect();
-
-    let mut events = Vec::new();
-    let damping = (1.0 - 2.0 * dt).clamp(0.0, 1.0);
-
-    for i in 0..bodies.len() {
-        for j in (i + 1)..bodies.len() {
-            let a = bodies[i];
-            let b = bodies[j];
-            if a.is_static && b.is_static {
-                continue;
-            }
-            let Some((normal, penetration)) = shape_contact(a.shape, b.shape) else {
-                continue;
-            };
-            let is_trigger = a.is_trigger || b.is_trigger;
-            events.push(CollisionEvent {
-                a: a.id,
-                b: b.id,
-                is_trigger,
-                normal,
-                penetration,
-            });
-            if is_trigger {
-                continue;
-            }
-
-            let (left, right) = world.entities.split_at_mut(b.index);
-            let entity_a = &mut left[a.index];
-            let entity_b = &mut right[0];
-            match (a.is_static, b.is_static) {
-                (false, true) => {
-                    entity_a.transform.position += normal * penetration;
-                    let vn = entity_a.velocity.dot(normal);
-                    if vn < 0.0 {
-                        let restitution = entity_a.restitution.max(0.0);
-                        entity_a.velocity -= normal * (1.0 + restitution) * vn;
-                    }
-                    if normal.y > 0.7 {
-                        entity_a.velocity.x *= damping;
-                        entity_a.velocity.z *= damping;
-                    }
-                }
-                (true, false) => {
-                    entity_b.transform.position -= normal * penetration;
-                    let contact_normal = -normal;
-                    let vn = entity_b.velocity.dot(contact_normal);
-                    if vn < 0.0 {
-                        let restitution = entity_b.restitution.max(0.0);
-                        entity_b.velocity -= contact_normal * (1.0 + restitution) * vn;
-                    }
-                    if contact_normal.y > 0.7 {
-                        entity_b.velocity.x *= damping;
-                        entity_b.velocity.z *= damping;
-                    }
-                }
-                (false, false) => {
-                    entity_a.transform.position += normal * penetration * 0.5;
-                    entity_b.transform.position -= normal * penetration * 0.5;
-                    let relative = (entity_a.velocity - entity_b.velocity).dot(normal);
-                    if relative < 0.0 {
-                        let restitution =
-                            (entity_a.restitution + entity_b.restitution) * 0.5;
-                        let impulse = -(1.0 + restitution) * relative * 0.5;
-                        entity_a.velocity += normal * impulse;
-                        entity_b.velocity -= normal * impulse;
-                    }
-                }
-                (true, true) => {}
-            }
-        }
-    }
-
-    events
+    physics.step(world, fixed_dt, gravity)
 }
 
 fn aabb_face_normal(aabb: &Aabb, point: Vec3) -> Vec3 {
@@ -659,6 +548,7 @@ mod tests {
             is_static,
             is_trigger: false,
             use_gravity: false,
+            ..Collider::default()
         }
     }
 
@@ -671,6 +561,7 @@ mod tests {
             is_static: true,
             is_trigger: false,
             use_gravity: false,
+            ..Collider::default()
         })
     }
 
@@ -811,7 +702,9 @@ mod tests {
         assert!(events.iter().any(|event| !event.is_trigger));
         let entity = &world.entities()[cube];
         assert!(entity.velocity.y > 0.0);
-        assert!((entity.transform.position.y - 0.5).abs() < 1e-3);
+        // Jolt resolves overlap over more than one step; allow the residual
+        // penetration slop instead of the old solver's exact one-step snap.
+        assert!((entity.transform.position.y - 0.5).abs() < 0.05);
     }
 
     #[test]
@@ -827,6 +720,7 @@ mod tests {
                     is_static: true,
                     is_trigger: true,
                     use_gravity: false,
+                    ..Collider::default()
                 },
             ),
         );

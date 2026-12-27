@@ -1,0 +1,144 @@
+#version 450
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+struct Particle {
+    vec4 pos_life;
+    vec4 vel_age;
+    vec4 color;
+    vec4 size_params;
+};
+
+layout(std140, set = 0, binding = 0) uniform ParticleUBO {
+    mat4 view_proj;
+    mat4 inv_view_proj;
+    vec4 camera_pos;      // xyz, time
+    vec4 camera_right;    // xyz, unused
+    vec4 camera_up;       // xyz, dt
+    vec4 sim_params;      // gravity, drag, turbulence, restitution
+    vec4 bounds;          // floor_y, floor_enabled, damping, curl_scale
+    vec4 resolution;      // width, height, texel_x, texel_y
+    vec4 depth_params;    // enabled, radius, restitution, damping
+    ivec4 counts;         // capacity, spawn_start, spawn_count, flags
+} u;
+
+layout(std430, set = 0, binding = 1) buffer Particles {
+    Particle particles[];
+} particle_buf;
+
+layout(std430, set = 0, binding = 2) buffer LiveIndices {
+    uint live_indices[];
+} live_buf;
+
+layout(std430, set = 0, binding = 3) buffer IndirectCommand {
+    uint vertex_count;
+    uint instance_count;
+    uint first_vertex;
+    uint first_instance;
+} indirect_buf;
+
+layout(std430, set = 0, binding = 4) readonly buffer Spawns {
+    Particle spawns[];
+} spawn_buf;
+
+layout(std430, set = 0, binding = 5) buffer Counters {
+    uint alive_counter;
+} counter_buf;
+
+layout(std430, set = 0, binding = 6) buffer Readback {
+    uint alive_count;
+} readback_buf;
+
+layout(set = 1, binding = 0) uniform sampler2D u_scene_depth;
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    int capacity = max(u.counts.x, 1);
+    if (index >= uint(capacity)) {
+        return;
+    }
+
+    uint spawn_start = uint(max(u.counts.y, 0));
+    uint spawn_count = uint(max(u.counts.z, 0));
+    uint rel = (index + uint(capacity) - spawn_start) % uint(capacity);
+    bool is_spawn = spawn_count > 0u && rel < spawn_count;
+
+    Particle p;
+    if (is_spawn) {
+        p = spawn_buf.spawns[rel];
+    } else {
+        p = particle_buf.particles[index];
+    }
+
+    float dt = u.camera_up.w;
+    if (!is_spawn && p.pos_life.w > 0.0 && dt > 0.0) {
+        vec3 pos = p.pos_life.xyz;
+        vec3 vel = p.vel_age.xyz;
+        float seed = p.size_params.z;
+
+        vel.y -= u.sim_params.x * dt;
+        float drag = clamp(1.0 - u.sim_params.y * dt, 0.0, 1.0);
+        vel *= drag;
+
+        float t = u.camera_pos.w;
+        vec3 turbulence = vec3(
+            sin(pos.y * 1.7 + seed * 12.3 + t * 2.0),
+            sin(pos.z * 1.9 + seed * 7.1 + t * 1.3),
+            sin(pos.x * 2.1 + seed * 3.7 + t * 1.7)
+        );
+        vel += turbulence * (u.sim_params.z * u.bounds.w) * dt;
+        pos += vel * dt;
+
+        float floor_y = u.bounds.x;
+        if (u.bounds.y > 0.5 && pos.y < floor_y) {
+            pos.y = floor_y;
+            if (vel.y < 0.0) {
+                vel.y = -vel.y * u.sim_params.w;
+            }
+            vel.xz *= u.bounds.z;
+        }
+
+        if (u.depth_params.x > 0.5 && u.resolution.x > 0.0) {
+            vec4 clip = u.view_proj * vec4(pos, 1.0);
+            if (clip.w > 1e-4) {
+                vec2 ndc = clip.xy / clip.w;
+                vec2 uv = ndc * 0.5 + 0.5;
+                if (uv.x > 0.0 && uv.x < 1.0 && uv.y > 0.0 && uv.y < 1.0) {
+                    float scene_depth = texture(u_scene_depth, uv).r;
+                    if (scene_depth > 0.0 && scene_depth < 0.9999) {
+                        vec4 world = u.inv_view_proj * vec4(ndc, scene_depth, 1.0);
+                        if (abs(world.w) > 1e-5) {
+                            vec3 scene_pos = world.xyz / world.w;
+                            vec3 delta = pos - scene_pos;
+                            float dist = length(delta);
+                            float radius = u.depth_params.y;
+                            if (dist > 1e-4 && dist < radius) {
+                                vec3 n = delta / dist;
+                                pos = scene_pos + n * radius;
+                                float vn = dot(vel, n);
+                                if (vn < 0.0) {
+                                    vel -= n * (1.0 + u.depth_params.z) * vn;
+                                }
+                                vel *= u.depth_params.w;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        p.pos_life.xyz = pos;
+        p.pos_life.w -= dt;
+        p.vel_age.xyz = vel;
+        p.vel_age.w += dt;
+    }
+
+    particle_buf.particles[index] = p;
+
+    if (p.pos_life.w > 0.0) {
+        uint slot = atomicAdd(counter_buf.alive_counter, 1u);
+        if (slot < uint(capacity)) {
+            live_buf.live_indices[slot] = index;
+        }
+    }
+}

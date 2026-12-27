@@ -9,14 +9,14 @@ fi
 cd "$(dirname "$0")"
 
 shopt -s nullglob
-shaders=(shaders/*.vert shaders/*.frag)
+shaders=(shaders/*.vert shaders/*.frag shaders/*.comp)
 if [ ${#shaders[@]} -eq 0 ]; then
-    echo "Error: no .vert or .frag shaders found in shaders/." >&2
+    echo "Error: no shader sources found in shaders/." >&2
     exit 1
 fi
 
 for shader in "${shaders[@]}"; do
     out="${shader}.spv"
     echo "Compiling $shader -> $out"
-    glslc "$shader" -o "$out"
+    glslc --target-env=vulkan1.1 "$shader" -o "$out"
 done

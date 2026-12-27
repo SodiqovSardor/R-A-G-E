@@ -51,6 +51,36 @@ pub fn white_1x1() -> TextureData {
     }
 }
 
+/// White fallback for linear data maps such as occlusion.
+pub fn white_unorm_1x1() -> TextureData {
+    TextureData {
+        width: 1,
+        height: 1,
+        rgba: vec![255, 255, 255, 255],
+        srgb: false,
+    }
+}
+
+/// Flat tangent-space normal `(0.5, 0.5, 1.0, 1.0)` in UNORM.
+pub fn flat_normal_1x1() -> TextureData {
+    TextureData {
+        width: 1,
+        height: 1,
+        rgba: vec![128, 128, 255, 255],
+        srgb: false,
+    }
+}
+
+/// Default metallic-roughness map `(1.0, 1.0, 0.0, 1.0)` in UNORM.
+pub fn default_metallic_roughness_1x1() -> TextureData {
+    TextureData {
+        width: 1,
+        height: 1,
+        rgba: vec![255, 255, 0, 255],
+        srgb: false,
+    }
+}
+
 pub fn checkerboard(size: u32, cell_size: u32, color_a: [u8; 4], color_b: [u8; 4]) -> TextureData {
     let size = size.max(1);
     let cell_size = cell_size.max(1);
@@ -75,10 +105,16 @@ pub struct GpuTexture {
     pub memory: vk::DeviceMemory,
     pub view: vk::ImageView,
     pub sampler: vk::Sampler,
-    pub descriptor_set: vk::DescriptorSet,
 }
 
 impl GpuTexture {
+    pub fn descriptor_info(&self) -> vk::DescriptorImageInfo {
+        vk::DescriptorImageInfo::default()
+            .sampler(self.sampler)
+            .image_view(self.view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn from_data(
         device: &Device,
@@ -86,8 +122,6 @@ impl GpuTexture {
         physical_device: vk::PhysicalDevice,
         queue: vk::Queue,
         command_pool: vk::CommandPool,
-        descriptor_pool: vk::DescriptorPool,
-        descriptor_layout: vk::DescriptorSetLayout,
         data: &TextureData,
         anisotropy_supported: bool,
         max_anisotropy: f32,
@@ -99,8 +133,6 @@ impl GpuTexture {
                 physical_device,
                 queue,
                 command_pool,
-                descriptor_pool,
-                descriptor_layout,
                 data,
                 anisotropy_supported,
                 max_anisotropy,
@@ -118,8 +150,6 @@ impl GpuTexture {
         physical_device: vk::PhysicalDevice,
         queue: vk::Queue,
         command_pool: vk::CommandPool,
-        descriptor_pool: vk::DescriptorPool,
-        descriptor_layout: vk::DescriptorSetLayout,
         data: &TextureData,
         anisotropy_supported: bool,
         max_anisotropy: f32,
@@ -131,8 +161,6 @@ impl GpuTexture {
                 physical_device,
                 queue,
                 command_pool,
-                descriptor_pool,
-                descriptor_layout,
                 data,
                 anisotropy_supported,
                 max_anisotropy,
@@ -149,8 +177,6 @@ impl GpuTexture {
         physical_device: vk::PhysicalDevice,
         queue: vk::Queue,
         command_pool: vk::CommandPool,
-        descriptor_pool: vk::DescriptorPool,
-        descriptor_layout: vk::DescriptorSetLayout,
         data: &TextureData,
         anisotropy_supported: bool,
         max_anisotropy: f32,
@@ -288,45 +314,11 @@ impl GpuTexture {
                 }
             };
 
-            let layouts = [descriptor_layout];
-            let set_info = vk::DescriptorSetAllocateInfo::default()
-                .descriptor_pool(descriptor_pool)
-                .set_layouts(&layouts);
-            let descriptor_set = match device.allocate_descriptor_sets(&set_info) {
-                Ok(mut sets) => sets
-                    .pop()
-                    .ok_or_else(|| "no texture descriptor set allocated".to_string()),
-                Err(err) => Err(format!("allocate_descriptor_sets failed: {err:?}")),
-            };
-            let descriptor_set = match descriptor_set {
-                Ok(set) => set,
-                Err(err) => {
-                    device.destroy_sampler(sampler, None);
-                    device.destroy_image_view(view, None);
-                    device.destroy_image(image, None);
-                    device.free_memory(memory, None);
-                    return Err(err);
-                }
-            };
-
-            let image_info = [vk::DescriptorImageInfo::default()
-                .sampler(sampler)
-                .image_view(view)
-                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-            let write = vk::WriteDescriptorSet::default()
-                .dst_set(descriptor_set)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(1)
-                .image_info(&image_info);
-            device.update_descriptor_sets(&[write], &[]);
-
             Ok(Self {
                 image,
                 memory,
                 view,
                 sampler,
-                descriptor_set,
             })
         }
     }
@@ -428,7 +420,16 @@ mod tests {
     fn procedural_textures_are_rgba() {
         let white = white_1x1();
         assert_eq!(white.width, 1);
+        assert!(white.srgb);
         assert_eq!(white.rgba, vec![255, 255, 255, 255]);
+        let white_unorm = white_unorm_1x1();
+        assert!(!white_unorm.srgb);
+        let flat = flat_normal_1x1();
+        assert!(!flat.srgb);
+        assert_eq!(flat.rgba, vec![128, 128, 255, 255]);
+        let mr = default_metallic_roughness_1x1();
+        assert!(!mr.srgb);
+        assert_eq!(mr.rgba, vec![255, 255, 0, 255]);
         let checker = checkerboard(4, 2, [0, 0, 0, 255], [255, 255, 255, 255]);
         assert_eq!(checker.width, 4);
         assert_eq!(checker.rgba.len(), 4 * 4 * 4);

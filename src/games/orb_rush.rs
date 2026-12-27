@@ -4,7 +4,7 @@ use winit::keyboard::KeyCode;
 
 use crate::core::window::{TitleUpdater, set_cursor_captured};
 use crate::core::{EngineContext, Game, asset_path};
-use crate::physics::{self, Ray};
+use crate::physics::{self, PhysicsWorld, Ray};
 use crate::renderer::hud::Hud;
 use crate::renderer::{CUBE_MESH, PLANE_MESH, SPHERE_MESH};
 use crate::scene::entity::{Collider, ColliderShape, Entity, EntityId};
@@ -65,6 +65,7 @@ const HAZARD_SPAWNS: [(f32, f32); 6] = [
 
 pub struct OrbRushGame {
     world: World,
+    physics: PhysicsWorld,
     captured: bool,
     title: TitleUpdater,
     timer: Timer,
@@ -88,6 +89,7 @@ impl Default for OrbRushGame {
     fn default() -> Self {
         let mut game = Self {
             world: World::new(),
+            physics: PhysicsWorld::new(),
             captured: false,
             title: TitleUpdater::default(),
             timer: Timer::new(GAME_DURATION),
@@ -120,6 +122,7 @@ fn static_box(half_extents: [f32; 3], offset: [f32; 3]) -> Collider {
         is_static: true,
         is_trigger: false,
         use_gravity: false,
+        ..Collider::default()
     }
 }
 
@@ -161,6 +164,7 @@ fn orb_entity(x: f32, z: f32, color: [f32; 4]) -> Entity {
         is_static: true,
         is_trigger: true,
         use_gravity: false,
+        ..Collider::default()
     })
 }
 
@@ -172,7 +176,7 @@ fn hazard_entity(position: Vec3, velocity: Vec3) -> Entity {
     .with_name("hazard")
     .with_tag("hazard")
     .with_tint([1.0, 0.28, 0.3, 1.0])
-    .with_spin(Vec3::new(0.0, 2.4, 1.2))
+    .with_angular_velocity(Vec3::new(0.0, 2.4, 1.2))
     .with_collider(Collider {
         shape: ColliderShape::Box {
             half_extents: [0.5, 0.5, 0.5],
@@ -181,6 +185,7 @@ fn hazard_entity(position: Vec3, velocity: Vec3) -> Entity {
         is_static: false,
         is_trigger: false,
         use_gravity: false,
+        ..Collider::default()
     })
     .with_velocity(velocity)
     .with_restitution(1.0)
@@ -387,6 +392,8 @@ impl OrbRushGame {
         for slot in 0..HAZARD_COUNT {
             self.spawn_hazard_at(slot);
         }
+        self.physics.reset();
+        self.physics.sync_from_world(&self.world);
         self.sync_lights();
     }
 
@@ -686,7 +693,7 @@ impl Game for OrbRushGame {
         }
 
         let gravity = self.world.environment.gravity;
-        let _events = physics::step_physics(&mut self.world, dt, gravity);
+        let _events = self.physics.step(&mut self.world, dt, gravity);
         self.sync_lights();
 
         if self.check_finish() {

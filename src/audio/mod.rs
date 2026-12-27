@@ -1,6 +1,5 @@
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{BufReader, Cursor};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -109,13 +108,6 @@ impl Audio {
         }
     }
 
-    fn open_decoder(path: &Path) -> Result<Decoder<BufReader<File>>, String> {
-        let file = File::open(path)
-            .map_err(|err| format!("failed to open audio file {}: {err}", path.display()))?;
-        Decoder::new(BufReader::new(file))
-            .map_err(|err| format!("failed to decode audio file {}: {err}", path.display()))
-    }
-
     fn resolve_sfx_path(path: &Path) -> PathBuf {
         if path.is_absolute() {
             path.to_path_buf()
@@ -131,23 +123,13 @@ impl Audio {
         if self.sfx_cache.contains_key(&key) {
             return true;
         }
-        if !path.exists() {
-            eprintln!(
-                "Warning: sound effect file not found: {}.",
-                path.display()
-            );
-            return false;
-        }
-        match std::fs::read(&path) {
+        match crate::core::read_asset_bytes(&key) {
             Ok(bytes) => {
                 self.sfx_cache.insert(key, Arc::from(bytes));
                 true
             }
             Err(err) => {
-                eprintln!(
-                    "Warning: failed to read sound effect {}: {err}",
-                    path.display()
-                );
+                eprintln!("Warning: sound effect unavailable: {err}");
                 false
             }
         }
@@ -167,24 +149,14 @@ impl Audio {
         let bytes = if let Some(bytes) = self.sfx_cache.get(&key) {
             Arc::clone(bytes)
         } else {
-            if !path.exists() {
-                eprintln!(
-                    "Warning: sound effect file not found: {}.",
-                    path.display()
-                );
-                return false;
-            }
-            match std::fs::read(&path) {
+            match crate::core::read_asset_bytes(&key) {
                 Ok(data) => {
                     let bytes: Arc<[u8]> = Arc::from(data);
                     self.sfx_cache.insert(key, Arc::clone(&bytes));
                     bytes
                 }
                 Err(err) => {
-                    eprintln!(
-                        "Warning: failed to read sound effect {}: {err}",
-                        path.display()
-                    );
+                    eprintln!("Warning: sound effect unavailable: {err}");
                     return false;
                 }
             }
@@ -222,10 +194,14 @@ impl Audio {
             );
             return false;
         }
-        if !path.exists() {
-            eprintln!("Warning: music file not found: {}.", path.display());
-            return false;
-        }
+        let path_key = path.to_string_lossy().into_owned();
+        let bytes = match crate::core::read_asset_bytes(&path_key) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                eprintln!("Warning: music unavailable: {err}");
+                return false;
+            }
+        };
 
         self.stop_music();
         self.music_volume = volume.max(0.0).clamp(0.0, 2.0);
@@ -234,32 +210,19 @@ impl Audio {
         };
         let player = Player::connect_new(sink.mixer());
         if looped {
-            let file = match File::open(path) {
-                Ok(file) => file,
-                Err(err) => {
-                    eprintln!(
-                        "Warning: failed to open music file {}: {err}",
-                        path.display()
-                    );
-                    return false;
-                }
-            };
-            let decoder = match Decoder::new_looped(BufReader::new(file)) {
+            let decoder = match Decoder::new_looped(Cursor::new(bytes)) {
                 Ok(decoder) => decoder,
                 Err(err) => {
-                    eprintln!(
-                        "Warning: failed to decode music file {}: {err}",
-                        path.display()
-                    );
+                    eprintln!("Warning: failed to decode music file {}: {err}", path.display());
                     return false;
                 }
             };
             player.append(decoder);
         } else {
-            let decoder = match Self::open_decoder(path) {
+            let decoder = match Decoder::new(Cursor::new(bytes)) {
                 Ok(decoder) => decoder,
                 Err(err) => {
-                    eprintln!("Warning: {err}");
+                    eprintln!("Warning: failed to decode music file {}: {err}", path.display());
                     return false;
                 }
             };
@@ -267,7 +230,7 @@ impl Audio {
         }
         player.set_volume(self.effective_music_volume());
         self.music = Some(player);
-        self.music_path = Some(path.to_string_lossy().into_owned());
+        self.music_path = Some(path_key);
         true
     }
 
