@@ -9,6 +9,8 @@ pub struct WindowConfig {
     pub width: u32,
     pub height: u32,
     pub resizable: bool,
+    /// Public window option reserved for games that boot with captured input.
+    #[allow(dead_code)]
     pub start_captured: bool,
 }
 

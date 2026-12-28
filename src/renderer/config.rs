@@ -1,9 +1,55 @@
 use ash::vk;
 
+/// Named quality tiers for the main cost knobs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderPreset {
+    Low,
+    Balanced,
+    Ultra,
+}
+
+impl RenderPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "LOW",
+            Self::Balanced => "BALANCED",
+            Self::Ultra => "ULTRA",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Low => Self::Balanced,
+            Self::Balanced => Self::Ultra,
+            Self::Ultra => Self::Low,
+        }
+    }
+
+    pub fn render_config(self) -> RenderConfig {
+        let (shadow_resolution, bloom_mip_count, max_particles, depth_collision_enabled, fxaa_enabled) =
+            match self {
+                Self::Low => (1024, 2, 16_384, false, false),
+                Self::Balanced => (2048, 4, 65_536, true, true),
+                Self::Ultra => (4096, 5, 131_072, true, true),
+            };
+        RenderConfig {
+            preset: self,
+            shadow_resolution,
+            bloom_mip_count,
+            max_particles,
+            use_compute_particles: true,
+            depth_collision_enabled,
+            fxaa_enabled,
+        }
+    }
+}
+
 /// Tunable settings for heavy render passes. Low-end / mobile presets can
 /// change every pass from this one struct.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RenderConfig {
+    /// Named quality tier last applied by the renderer.
+    pub preset: RenderPreset,
     /// Shadow map resolution: 0 disables shadows. Typical values: 1024, 2048, 4096.
     pub shadow_resolution: u32,
     /// Bloom chain mip count in `0..=5`. Zero disables bloom.
@@ -14,17 +60,13 @@ pub struct RenderConfig {
     pub use_compute_particles: bool,
     /// Allow particles to sample the scene depth buffer for screen-space bounce.
     pub depth_collision_enabled: bool,
+    /// Inline post-ACES FXAA toggle.
+    pub fxaa_enabled: bool,
 }
 
 impl Default for RenderConfig {
     fn default() -> Self {
-        Self {
-            shadow_resolution: 2048,
-            bloom_mip_count: 4,
-            max_particles: 65_536,
-            use_compute_particles: true,
-            depth_collision_enabled: true,
-        }
+        RenderPreset::Balanced.render_config()
     }
 }
 
@@ -52,7 +94,12 @@ pub struct Telemetry {
     pub shadow_resolution: u32,
     pub bloom_mips: u32,
     pub exposure: f32,
+    /// Public diagnostics field reserved for debug overlays.
+    #[allow(dead_code)]
     pub gpu_particles_enabled: bool,
+    pub fxaa_enabled: bool,
+    /// Public diagnostics field reserved for debug overlays.
+    #[allow(dead_code)]
     pub hdr_format: vk::Format,
 }
 
@@ -68,6 +115,7 @@ impl Default for Telemetry {
             bloom_mips: 0,
             exposure: 1.0,
             gpu_particles_enabled: false,
+            fxaa_enabled: false,
             hdr_format: vk::Format::UNDEFINED,
         }
     }
@@ -201,6 +249,7 @@ pub fn choose_composite_alpha(supported: vk::CompositeAlphaFlagsKHR) -> vk::Comp
 
 /// Choose a queue family that has GRAPHICS + COMPUTE (+ present). If no family
 /// has compute together with graphics/present, fall back to graphics+present.
+#[allow(dead_code)] // Public capability helper reserved for custom renderer setups.
 pub fn choose_queue_family<F>(mut supports: F) -> Option<(u32, bool)>
 where
     F: FnMut(u32) -> (bool, bool, bool),
@@ -229,6 +278,7 @@ where
 }
 
 /// Align a byte offset up to `alignment`. Returns `value` when alignment is 0.
+#[allow(dead_code)] // Public alignment helper used by tests and custom buffer layouts.
 pub fn align_up(value: u64, alignment: u64) -> u64 {
     let alignment = alignment.max(1);
     let rem = value % alignment;
@@ -399,6 +449,38 @@ mod tests {
             _ => (false, false, false),
         });
         assert_eq!(chosen, Some((0, false)));
+    }
+
+    #[test]
+    fn render_presets_define_expected_tiers() {
+        let low = RenderPreset::Low.render_config();
+        assert_eq!(low.preset, RenderPreset::Low);
+        assert_eq!(low.shadow_resolution, 1024);
+        assert_eq!(low.bloom_mip_count, 2);
+        assert_eq!(low.max_particles, 16_384);
+        assert!(!low.depth_collision_enabled);
+        assert!(!low.fxaa_enabled);
+
+        let balanced = RenderPreset::Balanced.render_config();
+        assert_eq!(balanced.preset, RenderPreset::Balanced);
+        assert_eq!(balanced.shadow_resolution, 2048);
+        assert_eq!(balanced.bloom_mip_count, 4);
+        assert_eq!(balanced.max_particles, 65_536);
+        assert!(balanced.depth_collision_enabled);
+        assert!(balanced.fxaa_enabled);
+        assert_eq!(RenderConfig::default(), balanced);
+
+        let ultra = RenderPreset::Ultra.render_config();
+        assert_eq!(ultra.preset, RenderPreset::Ultra);
+        assert_eq!(ultra.shadow_resolution, 4096);
+        assert_eq!(ultra.bloom_mip_count, 5);
+        assert_eq!(ultra.max_particles, 131_072);
+        assert!(ultra.depth_collision_enabled);
+        assert!(ultra.fxaa_enabled);
+
+        assert_eq!(RenderPreset::Low.next(), RenderPreset::Balanced);
+        assert_eq!(RenderPreset::Balanced.next(), RenderPreset::Ultra);
+        assert_eq!(RenderPreset::Ultra.next(), RenderPreset::Low);
     }
 
     #[test]

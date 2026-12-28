@@ -12,6 +12,7 @@ pub struct TextureData {
     pub srgb: bool,
 }
 
+#[allow(dead_code)] // Public texture loading helper reserved for games and tools.
 pub fn load_texture_file(path: &Path) -> Result<TextureData, String> {
     let image = image::open(path).map_err(|err| format!("image decode failed: {err}"))?;
     let rgba = image.to_rgba8();

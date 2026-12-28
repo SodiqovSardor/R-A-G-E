@@ -92,10 +92,12 @@ impl Input {
         }
     }
 
+    #[allow(dead_code)] // Public input state query reserved for games.
     pub fn is_cursor_captured(&self) -> bool {
         self.cursor_captured
     }
 
+    #[allow(dead_code)] // Public frame hook reserved for game loops.
     pub fn begin_frame(&mut self) {
         self.clear_transient_state();
     }
@@ -134,6 +136,7 @@ impl Input {
         self.keys_pressed.contains(&key)
     }
 
+    #[allow(dead_code)] // Public edge-triggered input query reserved for games.
     pub fn key_released(&self, key: KeyCode) -> bool {
         self.keys_released.contains(&key)
     }
@@ -146,6 +149,7 @@ impl Input {
         self.mouse_pressed.contains(&button)
     }
 
+    #[allow(dead_code)] // Public edge-triggered input query reserved for games.
     pub fn mouse_released(&self, button: MouseButton) -> bool {
         self.mouse_released.contains(&button)
     }
@@ -172,6 +176,7 @@ impl Input {
         (x, y)
     }
 
+    #[allow(dead_code)] // Public input axis helper reserved for games.
     pub fn vertical_axis(&self) -> f32 {
         let mut value = 0.0;
         if self.key_held(KeyCode::Space) {

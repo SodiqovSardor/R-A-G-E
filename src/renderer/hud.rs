@@ -346,6 +346,7 @@ impl Hud {
         self.vertices.len() / VERTICES_PER_QUAD
     }
 
+    #[allow(dead_code)] // Public HUD overflow query reserved for games and tests.
     pub fn overflowed(&self) -> bool {
         self.overflowed
     }

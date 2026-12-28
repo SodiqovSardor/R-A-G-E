@@ -21,6 +21,8 @@ pub struct MaterialMaps {
 /// Owned material values extracted from a glTF material.
 #[derive(Clone, Debug)]
 pub struct LoadedMaterial {
+    /// Public asset metadata kept for tools and future material browsers.
+    #[allow(dead_code)]
     pub name: String,
     pub base_color: [f32; 4],
     pub metallic: f32,
@@ -65,6 +67,8 @@ pub struct LoadedMesh {
 
 #[derive(Clone, Debug)]
 pub struct LoadedAsset {
+    /// Public asset metadata kept for tools and future asset browsers.
+    #[allow(dead_code)]
     pub name: String,
     pub meshes: Vec<LoadedMesh>,
     pub bounds: Aabb,
@@ -432,6 +436,7 @@ pub fn load_gltf_asset(path: &str) -> Result<LoadedAsset, String> {
 }
 
 /// Compatibility helper returning the first loaded mesh.
+#[allow(dead_code)] // Public compatibility API reserved for games and tools.
 pub fn load_gltf_mesh(path: &str) -> Result<MeshData, String> {
     let asset = load_gltf_asset(path)?;
     asset

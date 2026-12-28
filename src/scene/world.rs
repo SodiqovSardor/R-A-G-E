@@ -43,6 +43,9 @@ pub struct EnvironmentSettings {
     /// HDR exposure multiplier applied by the tone-map pass.
     #[serde(default = "default_exposure")]
     pub exposure: f32,
+    /// Inline post-ACES FXAA toggle. Old scenes without this field default to on.
+    #[serde(default = "default_fxaa_enabled")]
+    pub fxaa_enabled: bool,
 }
 
 impl Default for EnvironmentSettings {
@@ -62,8 +65,13 @@ impl Default for EnvironmentSettings {
             shadow_resolution: default_shadow_resolution(),
             bloom_mip_count: default_bloom_mip_count(),
             exposure: default_exposure(),
+            fxaa_enabled: default_fxaa_enabled(),
         }
     }
+}
+
+fn default_fxaa_enabled() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -101,6 +109,7 @@ impl GamePhase {
         matches!(self, Self::Playing)
     }
 
+    #[allow(dead_code)] // Public game-phase query reserved for games.
     pub fn is_paused(self) -> bool {
         matches!(self, Self::Paused)
     }
@@ -148,6 +157,7 @@ impl Timer {
         (self.duration - self.elapsed).max(0.0)
     }
 
+    #[allow(dead_code)] // Public timer helper reserved for HUD bars in games.
     pub fn progress(&self) -> f32 {
         if self.duration <= 0.0 {
             1.0
@@ -156,6 +166,7 @@ impl Timer {
         }
     }
 
+    #[allow(dead_code)] // Public timer helper reserved for games.
     pub fn reset(&mut self) {
         self.elapsed = 0.0;
         self.running = true;
@@ -234,6 +245,7 @@ impl World {
         id
     }
 
+    #[allow(dead_code)] // Public scene builder helper reserved for games and tests.
     pub fn spawn(&mut self, transform: Transform, mesh_id: usize) -> usize {
         self.spawn_entity(Entity::new(transform, mesh_id))
     }
@@ -253,15 +265,18 @@ impl World {
         }
     }
 
+    #[allow(dead_code)] // Public scene helper reserved for games and tests.
     pub fn clear(&mut self) {
         self.entities.clear();
         self.point_lights.clear();
     }
 
+    #[allow(dead_code)] // Public indexed entity query reserved for games and tests.
     pub fn entity(&self, index: usize) -> Option<&Entity> {
         self.entities.get(index)
     }
 
+    #[allow(dead_code)] // Public indexed entity query reserved for games and tests.
     pub fn entity_mut(&mut self, index: usize) -> Option<&mut Entity> {
         self.entities.get_mut(index)
     }
@@ -274,10 +289,12 @@ impl World {
         self.entities.iter_mut().find(|entity| entity.id == id)
     }
 
+    #[allow(dead_code)] // Public scene lookup reserved for games and tests.
     pub fn find_by_name(&self, name: &str) -> Option<usize> {
         self.entities.iter().position(|entity| entity.name == name)
     }
 
+    #[allow(dead_code)] // Public scene lookup reserved for games and tests.
     pub fn find_by_tag(&self, tag: &str) -> Option<usize> {
         self.entities.iter().position(|entity| entity.tag == tag)
     }
@@ -286,6 +303,7 @@ impl World {
         &self.entities
     }
 
+    #[allow(dead_code)] // Public scene slice accessor reserved for games and tests.
     pub fn entities_mut(&mut self) -> &mut [Entity] {
         &mut self.entities
     }
@@ -321,6 +339,7 @@ impl World {
             .retain(|entity| entity.lifetime.map_or(true, |lifetime| lifetime > 0.0));
     }
 
+    #[allow(dead_code)] // Public serialization helper reserved for games and tests.
     pub fn to_scene_data(&self) -> SceneData {
         self.to_scene_data_with(|mesh_id| builtin_mesh_key(mesh_id).map(str::to_string))
     }
@@ -351,6 +370,7 @@ impl World {
         }
     }
 
+    #[allow(dead_code)] // Public deserialization helper reserved for games and tests.
     pub fn from_scene_data(data: SceneData) -> Self {
         Self::from_scene_data_with(data, |_| None)
     }
@@ -394,6 +414,7 @@ impl World {
         world
     }
 
+    #[allow(dead_code)] // Public compatibility scene-save helper reserved for games.
     pub fn save_scene(&self, path: impl AsRef<Path>) -> Result<(), String> {
         self.save_scene_with(path, |mesh_id| {
             builtin_mesh_key(mesh_id).map(str::to_string)
@@ -416,6 +437,7 @@ impl World {
             .map_err(|err| format!("write scene {} failed: {err}", path.display()))
     }
 
+    #[allow(dead_code)] // Public compatibility scene-load helper reserved for games.
     pub fn load_scene(path: impl AsRef<Path>) -> Result<Self, String> {
         Self::load_scene_with(path, |_| None)
     }
@@ -618,6 +640,11 @@ mod tests {
             ]
         }"#;
         let data = SceneData::from_json(json).unwrap();
+        // Old scene JSON without shadow/bloom/exposure/fxaa_enabled uses defaults.
+        assert_eq!(data.environment.shadow_resolution, 2048);
+        assert_eq!(data.environment.bloom_mip_count, 4);
+        assert_eq!(data.environment.exposure, 1.0);
+        assert!(data.environment.fxaa_enabled);
         assert_eq!(data.entities[0].tag, "");
         assert_eq!(data.entities[0].effective_mesh_key(), "builtin:sphere");
         assert_eq!(data.entities[0].collider, None);

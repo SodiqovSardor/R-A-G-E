@@ -10,7 +10,6 @@ pub struct ShadowTarget {
     pub memory: vk::DeviceMemory,
     pub view: vk::ImageView,
     pub framebuffer: vk::Framebuffer,
-    pub is_dummy: bool,
 }
 
 impl ShadowTarget {
@@ -69,7 +68,6 @@ impl ShadowTarget {
                 memory,
                 view,
                 framebuffer,
-                is_dummy,
             }
         }
     }

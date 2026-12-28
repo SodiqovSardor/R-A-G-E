@@ -72,6 +72,7 @@ impl Time {
         }
     }
 
+    #[allow(dead_code)] // Public interpolation alpha used by tests and future fixed-step interpolation.
     pub fn alpha(&self) -> f32 {
         if self.fixed_dt <= 0.0 {
             0.0

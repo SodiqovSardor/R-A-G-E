@@ -33,6 +33,7 @@ const MAX_BODIES: u32 = 4096;
 
 /// Handle to a constraint created by [`PhysicsWorld`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[allow(dead_code)] // Public physics constraint handle reserved for games.
 pub struct ConstraintHandle {
     raw: u32,
 }
@@ -118,10 +119,12 @@ impl PhysicsWorld {
         }
     }
 
+    #[allow(dead_code)] // Public physics status query reserved for games.
     pub fn is_available(&self) -> bool {
         self.inner.is_some()
     }
 
+    #[allow(dead_code)] // Public physics status query reserved for HUD/debug tools.
     pub fn init_error(&self) -> Option<&str> {
         self.last_init_error.as_deref()
     }
@@ -545,6 +548,7 @@ impl PhysicsWorld {
         events
     }
 
+    #[allow(dead_code)] // Public impulse helper reserved for games and tests.
     pub fn apply_impulse(&mut self, id: EntityId, impulse: Vec3) -> bool {
         if !impulse.is_finite() || !valid_position(impulse) {
             eprintln!("Warning: physics impulse rejected: non-finite or out of range");
@@ -651,6 +655,7 @@ impl PhysicsWorld {
     /// Add a static triangle-mesh body (ramp, terrain or GLB prop) from local
     /// vertex positions and triangle indices. The mesh is local to `position`
     /// and `rotation`. Returns an error string when Jolt rejects the mesh.
+    #[allow(dead_code)] // Public static triangle-mesh API reserved for games.
     pub fn add_static_triangle_mesh(
         &mut self,
         vertices: &[[f32; 3]],
@@ -703,6 +708,7 @@ impl PhysicsWorld {
     }
 
     /// Create a fixed (weld) constraint between two entities at a world point.
+    #[allow(dead_code)] // Public constraint builder reserved for games.
     pub fn create_fixed_constraint(
         &mut self,
         a: EntityId,
@@ -729,6 +735,7 @@ impl PhysicsWorld {
     }
 
     /// Create a ball/point constraint between two entities at a world point.
+    #[allow(dead_code)] // Public constraint builder reserved for games.
     pub fn create_point_constraint(
         &mut self,
         a: EntityId,
@@ -752,6 +759,7 @@ impl PhysicsWorld {
 
     /// Create a hinge constraint. `axis` and `normal_axis` must be unit-length
     /// and perpendicular; `limits` is an optional `(min, max)` angle range.
+    #[allow(dead_code)] // Public constraint builder reserved for games.
     pub fn create_hinge_constraint(
         &mut self,
         a: EntityId,
@@ -793,6 +801,7 @@ impl PhysicsWorld {
         self.store_constraint(id.into(), a, b)
     }
 
+    #[allow(dead_code)] // Public constraint API reserved for games.
     pub fn remove_constraint(&mut self, handle: ConstraintHandle) -> bool {
         let Some(record) = self.constraints.remove(&handle.raw) else {
             return false;
@@ -806,10 +815,12 @@ impl PhysicsWorld {
         true
     }
 
+    #[allow(dead_code)] // Public constraint query reserved for games and tests.
     pub fn constraint_count(&self) -> usize {
         self.constraints.len()
     }
 
+    #[allow(dead_code)] // Internal helper for the reserved public constraint builders.
     fn store_constraint(
         &mut self,
         internal: AnyConstraintId,
@@ -830,6 +841,7 @@ impl PhysicsWorld {
         Some(handle)
     }
 
+    #[allow(dead_code)] // Internal helper for the reserved public constraint builders.
     fn constraint_bodies(&self, a: EntityId, b: EntityId) -> Option<(BodyId, BodyId)> {
         if a == b {
             eprintln!("Warning: constraint rejected: the two entities are the same");

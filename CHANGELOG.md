@@ -1,5 +1,75 @@
 # Changelog
 
+## 2026-12-28 — Phase C polish (SSE4.2 build, visuals, audio, debug draw)
+
+### Build and licensing
+- Added `.cargo/config.toml` with `JOLTC_PREBUILT = "off"` and the relative
+  `cmake/jolt-no-avx.cmake` toolchain file (no `force = true`). Plain
+  `cargo build` and `cargo test` now build Jolt from source and avoid AVX
+  `SIGILL` on SSE4.2-only CPUs. AVX machines can override from the shell.
+- `package.sh` checks for `cmake` early with an install hint and copies
+  `THIRD_PARTY_LICENSES.txt` into `dist/rage-linux-wayland/`.
+- Added `THIRD_PARTY_LICENSES.txt` from `Cargo.lock` and installed crate
+  metadata and license files. It covers all locked crates plus oxijolt,
+  Jolt Physics/joltc (MIT) and Symphonia (MPL-2.0 source-availability note).
+- Audited compiler warnings: removed dead private fields (`DrawItem::distance_sq`,
+  `ShadowTarget::is_dummy`, unused `RenderPreset::ALL`), added narrow commented
+  `#[allow(dead_code)]` attributes on reserved public engine APIs, and reached
+  0 warnings from 34 in the baseline build.
+
+### Rendering
+- Shared the procedural sky gradient and sun lobe between `sky.frag` and
+  `standard.frag`; added analytic sky-IBL specular reflections with
+  roughness-squared blur, `F_schlick_roughness`, occlusion, roughness >= 0.045,
+  `dot(N, V)` guards, correct `kD = (1-F) * (1-metallic)` and no IBL on unlit
+  materials. No new bindings or textures.
+- Replaced grid shadow PCF with a rotated 9-tap Poisson disk using
+  interleaved gradient noise, radius 1.5 texels, UV bounds checks and edge fade.
+- Added inline post-ACES FXAA to `post.frag`: tone-mapped neighbor samples,
+  perceptual luma, uniform push-constant branch and no double gamma.
+  `PostPushConstants` is now 32 bytes (<=128, 16-byte aligned).
+- Added `RenderPreset` (`Low`, `Balanced`, `Ultra`) on `RenderConfig` for shadow
+  resolution, bloom mips, particle capacity, depth collision and FXAA. Runtime
+  preset changes adjust active particle capacity and depth collision without
+  reallocating storage. Added `EnvironmentSettings::fxaa_enabled` with
+  `#[serde(default)]` (default true; old scene JSON loads unchanged).
+
+### Audio
+- Added pure-CPU `Audio::spatial_params` with clamped inverse-distance rolloff,
+  equal-power `pan` in `-1..=1`, smooth far fade and zero-distance guard.
+- Added `play_sfx_at` using rodio 0.23's `ChannelVolume` stereo pan mixer with
+  computed gain (avoiding double distance attenuation from `Spatial`) and
+  `play_sfx_varied` with per-key cooldowns and deterministic pitch variation.
+- Wired silent-when-missing hooks into Demo punch/spawn and Orb Rush
+  pickup/zap without changing existing audio methods.
+
+### DebugDraw and demo controls
+- Added `src/renderer/debug_draw.rs` and `shaders/debug_line.vert/frag`:
+  single-draw `LINE_LIST` overlay in the swapchain pass before the HUD, depth
+  test off, `line_width = 1.0`, double-buffered mapped vertex buffers, cap
+  16,384 lines/32,768 vertices, overflow guard, and zero draw/upload when empty.
+  Helpers: `clear`, `line`, `wire_box` (rotation-aware), `wire_sphere`,
+  `wire_capsule`, `wire_ray`, `draw_physics_world` with green sleeping dynamic,
+  orange active dynamic, cyan trigger and grey static colliders.
+- Demo `F2` cycles `RenderPreset`, `F3` toggles physics DebugDraw (and shows the
+  last `E` raycast hit line/normal for ~1 second), `F4` toggles FXAA. HUD shows
+  preset/FXAA/debug state and updated key hints.
+- Added tests for `spatial_params`, cooldowns, preset settings, DebugDraw
+  geometry/overflow, GPU struct sizes and old scene JSON without `fxaa_enabled`.
+
+### Verification
+- `./build_shaders.sh`: passed for all shaders, including debug line shaders.
+- Plain `cargo build`: passed with 0 warnings.
+- `cargo test`: 91 passed, 0 failed.
+- Debug smokes for `--game demo` and `--game orb-rush`: ran 4 seconds each,
+  loaded the book GLB, zero Vulkan validation errors.
+- `./package.sh`: passed; `dist/rage-linux-wayland/THIRD_PARTY_LICENSES.txt`
+  present. Both packaged games ran 4 seconds from `/tmp`, loaded the book GLB,
+  and printed no Vulkan validation errors. `dist/` was removed afterward.
+- Not checked interactively: visual appearance of IBL/FXAA/PCF, F2/F3/F4 key
+  presses, debug line overlay on screen, and audio playback with real files
+  and an audio device (the audio asset files are absent in this workspace).
+
 ## 2026-12-28 — Jolt rigid-body physics
 
 ### Added

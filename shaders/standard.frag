@@ -69,6 +69,11 @@ vec3 fresnel_schlick(float cos_theta, vec3 f0) {
     return f0 + (vec3(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
 }
 
+vec3 fresnel_schlick_roughness(float cos_theta, vec3 f0, float roughness) {
+    return f0 + (max(vec3(1.0 - roughness), f0) - f0)
+        * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
 vec3 eval_brdf(vec3 N, vec3 V, vec3 L, vec3 radiance, vec3 albedo, float metallic, float roughness, vec3 f0) {
     float ndl = max(dot(N, L), 0.0);
     if (ndl <= 0.0) {
@@ -84,6 +89,53 @@ vec3 eval_brdf(vec3 N, vec3 V, vec3 L, vec3 radiance, vec3 albedo, float metalli
     vec3 spec = (D * G * F) / max(4.0 * ndv * ndl, 1e-4);
     vec3 kd = (vec3(1.0) - F) * (1.0 - metallic);
     return (kd * albedo / PI + spec) * radiance * ndl;
+}
+
+// Shared procedural sky gradient + sun lobe (mirrored in sky.frag).
+vec3 procedural_sky(vec3 dir, float sun_blur) {
+    vec3 horizon = scene.fog_color_enabled.w > 0.5
+        ? scene.fog_color_enabled.xyz
+        : vec3(0.45, 0.58, 0.78);
+    vec3 zenith = mix(horizon, vec3(0.09, 0.20, 0.52), 0.75);
+    float h = clamp(dir.y, -1.0, 1.0);
+    vec3 sky;
+    if (h >= 0.0) {
+        sky = mix(horizon, zenith, pow(h, 0.55));
+    } else {
+        sky = mix(horizon, horizon * 0.35, clamp(-h * 2.5, 0.0, 1.0));
+    }
+
+    vec3 sun_dir = normalize(scene.sun_dir_intensity.xyz);
+    float sun_dot = max(dot(dir, sun_dir), 0.0);
+    float sun_strength = scene.sun_dir_intensity.w;
+    float tight = pow(sun_dot, 512.0) * 6.0;
+    float wide = pow(sun_dot, 24.0) * 0.35;
+    float blur = clamp(sun_blur, 0.0, 1.0);
+    float lobe = mix(tight, wide, blur) + wide * (1.0 - blur);
+    sky += scene.sun_color.xyz * sun_strength * lobe;
+    return sky;
+}
+
+vec3 sky_ibl_specular(vec3 N, vec3 V, float roughness, vec3 f0, float occlusion) {
+    float ndv_raw = dot(N, V);
+    if (!(ndv_raw > 0.0) || isnan(ndv_raw)) {
+        return vec3(0.0);
+    }
+    float ndv = clamp(ndv_raw, 1e-4, 1.0);
+    float r = clamp(roughness, 0.045, 1.0);
+    vec3 R = reflect(-V, N);
+    if (isnan(R.x) || isnan(R.y) || isnan(R.z) || !(dot(R, R) > 0.5)) {
+        R = N;
+    }
+    float blur = clamp(r * r, 0.0, 1.0);
+    vec3 blurred = normalize(mix(R, N, blur));
+    vec3 env = procedural_sky(blurred, blur);
+    vec3 F = fresnel_schlick_roughness(ndv, f0, r);
+    return env * F * clamp(occlusion, 0.0, 1.0);
+}
+
+float interleaved_gradient_noise(vec2 pixel) {
+    return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
 }
 
 float sample_shadow_pcf(vec3 world_pos, vec3 N) {
@@ -106,13 +158,32 @@ float sample_shadow_pcf(vec3 world_pos, vec3 N) {
     }
     float texel = max(scene.shadow_params.x, 1e-5);
     float bias = scene.shadow_params.y;
+    const vec2 poisson[9] = vec2[](
+        vec2(-0.6131, 0.0544),
+        vec2(0.2548, -0.1740),
+        vec2(-0.1768, -0.4352),
+        vec2(0.4693, 0.2670),
+        vec2(-0.3321, 0.4825),
+        vec2(0.0667, 0.7253),
+        vec2(0.6067, -0.6122),
+        vec2(-0.7041, -0.7359),
+        vec2(0.0042, -0.9687)
+    );
+    float angle = interleaved_gradient_noise(gl_FragCoord.xy) * 6.28318530718;
+    float ca = cos(angle);
+    float sa = sin(angle);
+    float radius = 1.5;
     float shadow = 0.0;
-    for (int y = -1; y <= 1; ++y) {
-        for (int x = -1; x <= 1; ++x) {
-            vec2 sample_uv = clamp(uv + vec2(float(x), float(y)) * texel, vec2(0.0), vec2(1.0));
-            float map_depth = texture(u_shadow_map, sample_uv).r;
-            shadow += (depth - bias <= map_depth) ? 1.0 : 0.0;
+    for (int i = 0; i < 9; ++i) {
+        vec2 o = poisson[i];
+        vec2 rotated = vec2(o.x * ca - o.y * sa, o.x * sa + o.y * ca);
+        vec2 sample_uv = uv + rotated * texel * radius;
+        if (sample_uv.x < 0.0 || sample_uv.x > 1.0 || sample_uv.y < 0.0 || sample_uv.y > 1.0) {
+            shadow += 1.0;
+            continue;
         }
+        float map_depth = texture(u_shadow_map, sample_uv).r;
+        shadow += (depth - bias <= map_depth) ? 1.0 : 0.0;
     }
     shadow /= 9.0;
     return mix(1.0, shadow, edge_fade);
@@ -172,6 +243,7 @@ void main() {
 
     vec3 color;
     if (pc.emissive_unlit.w > 0.5) {
+        // KHR_materials_unlit: skip lighting and sky IBL entirely.
         color = albedo + emissive;
     } else {
         vec3 sun_dir = normalize(scene.sun_dir_intensity.xyz);
@@ -180,11 +252,17 @@ void main() {
         vec3 sun_radiance = scene.sun_color.xyz * sun_intensity * PI * shadow;
         color = eval_brdf(N, V, sun_dir, sun_radiance, albedo, metallic, roughness, f0);
 
+        float ndv = max(dot(N, V), 0.0);
+        float ibl_roughness = max(roughness, 0.045);
+        vec3 f_ibl = fresnel_schlick_roughness(ndv, f0, ibl_roughness);
+        vec3 kd = (vec3(1.0) - f_ibl) * (1.0 - metallic);
+
         float hemi = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
         vec3 sky_ambient = scene.ambient_color.xyz;
         vec3 ground_ambient = scene.ambient_color.xyz * scene.ambient_color.w;
-        vec3 ambient = mix(ground_ambient, sky_ambient, hemi) * albedo * occlusion * (1.0 - metallic * 0.55);
-        color += ambient;
+        vec3 ambient = mix(ground_ambient, sky_ambient, hemi) * kd * occlusion;
+        color += ambient * albedo;
+        color += sky_ibl_specular(N, V, roughness, f0, occlusion);
 
         int count = clamp(scene.light_count.x, 0, 8);
         for (int i = 0; i < count; ++i) {

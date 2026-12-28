@@ -37,7 +37,11 @@ fn enabled_instance_layers(entry: &Entry) -> Vec<*const c_char> {
 
 #[derive(Clone, Copy, Debug)]
 pub struct DeviceLimits {
+    /// Public device metadata reserved for custom dynamic-buffer layouts.
+    #[allow(dead_code)]
     pub min_uniform_buffer_offset_alignment: u64,
+    /// Public device metadata reserved for custom dynamic-buffer layouts.
+    #[allow(dead_code)]
     pub min_storage_buffer_offset_alignment: u64,
     pub max_compute_work_group_invocations: u32,
     pub max_compute_work_group_count: [u32; 3],
@@ -57,6 +61,8 @@ pub struct VulkanContext {
     pub queue_supports_compute: bool,
     pub sampler_anisotropy_supported: bool,
     pub max_anisotropy: f32,
+    /// Public feature report reserved for feature-dependent game tooling.
+    #[allow(dead_code)]
     pub optional_features: OptionalFeatures,
     pub limits: DeviceLimits,
 }

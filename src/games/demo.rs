@@ -21,6 +21,10 @@ pub struct DemoGame {
     title: TitleUpdater,
     showcase_ready: bool,
     last_hit: String,
+    has_sfx: bool,
+    debug_draw_enabled: bool,
+    last_raycast: Option<(Vec3, Vec3, Vec3)>,
+    last_raycast_time: f32,
 }
 
 impl Default for DemoGame {
@@ -32,6 +36,10 @@ impl Default for DemoGame {
             title: TitleUpdater::default(),
             showcase_ready: false,
             last_hit: "none".to_string(),
+            has_sfx: false,
+            debug_draw_enabled: false,
+            last_raycast: None,
+            last_raycast_time: 0.0,
         }
     }
 }
@@ -310,7 +318,7 @@ impl Game for DemoGame {
         self.physics.reset();
         self.physics.sync_from_world(&self.world);
 
-        ctx.audio.preload_sfx(SFX_PATH);
+        self.has_sfx = ctx.audio.preload_sfx(SFX_PATH);
         let music_path = asset_path(MUSIC_PATH);
         if music_path.exists() {
             ctx.audio.play_music(&music_path, 0.55, true);
@@ -365,7 +373,17 @@ impl Game for DemoGame {
             self.world.set_phase(next);
         }
 
+        if self.last_raycast_time > 0.0 {
+            self.last_raycast_time = (self.last_raycast_time - ctx.time.dt).max(0.0);
+            if self.last_raycast_time <= 0.0 {
+                self.last_raycast = None;
+            }
+        }
+
         if ctx.input.key_pressed(KeyCode::KeyF) {
+            if self.has_sfx {
+                ctx.audio.play_sfx_varied(SFX_PATH, 0.6, Some("spawn"), 0.08, 0.1);
+            }
             let camera = ctx.renderer.camera();
             let forward = camera.forward();
             let spawn_position = camera.eye + forward * 2.5;
@@ -422,6 +440,11 @@ impl Game for DemoGame {
                     } else {
                         format!("{name} @ {:.1}m", hit.distance)
                     };
+                    self.last_raycast = Some((ray.origin, hit.point, hit.normal));
+                    self.last_raycast_time = 1.0;
+                    if self.has_sfx {
+                        ctx.audio.play_sfx_varied(SFX_PATH, 0.8, Some("punch"), 0.06, 0.08);
+                    }
                     let forward = ctx.renderer.camera().forward();
                     // Push at the exact hit point so a corner hit produces real torque.
                     let impulse = forward * 9.0 + Vec3::Y * 2.2;
@@ -433,6 +456,8 @@ impl Game for DemoGame {
                 }
                 None => {
                     self.last_hit = "none".to_string();
+                    self.last_raycast = None;
+                    self.last_raycast_time = 0.0;
                     println!("Raycast hit nothing");
                 }
             }
@@ -489,6 +514,26 @@ impl Game for DemoGame {
         if ctx.input.key_pressed(KeyCode::KeyN) {
             let sfx_path = asset_path(SFX_PATH);
             ctx.audio.play_sfx(&sfx_path, 1.0);
+        }
+
+        // Phase C quality and debug controls.
+        if ctx.input.key_pressed(KeyCode::F2) {
+            let preset = ctx.renderer.cycle_render_preset();
+            println!("Render preset: {}", preset.label());
+        }
+        if ctx.input.key_pressed(KeyCode::F3) {
+            self.debug_draw_enabled = !self.debug_draw_enabled;
+            println!(
+                "DebugDraw {}",
+                if self.debug_draw_enabled { "ON" } else { "OFF" }
+            );
+        }
+        if ctx.input.key_pressed(KeyCode::F4) {
+            ctx.renderer.toggle_fxaa();
+            println!(
+                "FXAA {}",
+                if ctx.renderer.fxaa_enabled() { "ON" } else { "OFF" }
+            );
         }
 
         // Overdrive Phase A showcase controls.
@@ -559,6 +604,9 @@ impl Game for DemoGame {
         let phys_ms = self.physics.last_step_ms;
         let phys_bodies = self.physics.body_count();
         let phys_active = self.physics.active_body_count();
+        let preset_label = ctx.renderer.render_preset().label();
+        let fxaa_on = telemetry.fxaa_enabled;
+        let debug_on = self.debug_draw_enabled;
 
         {
             let hud = ctx.renderer.hud_mut();
@@ -632,8 +680,20 @@ impl Game for DemoGame {
             };
             hud.text_shadow(16.0, 98.0, 1.0, phase_color, phase_text);
             hud.text_shadow(16.0, 110.0, 1.0, muted_text, &format!("HIT {}", hit_text));
+            hud.text_shadow(
+                16.0,
+                122.0,
+                1.0,
+                [0.72, 0.88, 1.0, 0.95],
+                &format!(
+                    "PRESET {}  FXAA {}  DEBUG {}",
+                    preset_label,
+                    if fxaa_on { "ON" } else { "OFF" },
+                    if debug_on { "ON" } else { "OFF" }
+                ),
+            );
             if muted {
-                hud.text_shadow(16.0, 122.0, 1.0, [1.0, 0.45, 0.45, 1.0], "AUDIO MUTED");
+                hud.text_shadow(16.0, 136.0, 1.0, [1.0, 0.45, 0.45, 1.0], "AUDIO MUTED");
             }
 
             // Center crosshair while playing.
@@ -642,20 +702,27 @@ impl Game for DemoGame {
             }
 
             // Bottom keybind strips.
-            hud.rect(8.0, sh - 42.0, sw - 16.0, 34.0, [0.02, 0.03, 0.06, 0.55]);
+            hud.rect(8.0, sh - 56.0, sw - 16.0, 48.0, [0.02, 0.03, 0.06, 0.55]);
             hud.text(
                 14.0,
-                sh - 36.0,
+                sh - 49.0,
                 1.0,
                 [0.82, 0.86, 0.94, 0.95],
                 "WASD move  T mouse  P pause  F spawn  E punch  O stack  V mute  R reset",
             );
             hud.text(
                 14.0,
-                sh - 22.0,
+                sh - 35.0,
                 1.0,
                 [0.82, 0.86, 0.94, 0.95],
-                "F5/F9 save/load  B bloom  L shadows  [ ] exposure  K spark  I stress",
+                "F2 preset  F3 debug  F4 FXAA  F5/F9 save/load  B bloom  L shadows  [ ] exposure",
+            );
+            hud.text(
+                14.0,
+                sh - 21.0,
+                1.0,
+                [0.82, 0.86, 0.94, 0.95],
+                "K spark  I stress  M music  N sfx",
             );
 
             // Centered translucent pause banner.
@@ -682,6 +749,21 @@ impl Game for DemoGame {
                     [0.85, 0.88, 0.95, 0.95],
                     "P TO RESUME",
                 );
+            }
+        }
+
+        let debug_enabled = self.debug_draw_enabled;
+        let last_raycast = self.last_raycast;
+        let world = &self.world;
+        let physics = &self.physics;
+        let debug = ctx.renderer.debug_draw_mut();
+        debug.clear();
+        if debug_enabled {
+            debug.draw_physics_world(world, physics);
+            if let Some((origin, point, normal)) = last_raycast {
+                debug.line(origin, point, [1.0, 0.92, 0.25, 0.95]);
+                let normal = normal.normalize_or_zero();
+                debug.line(point, point + normal * 0.45, [1.0, 0.3, 0.85, 0.95]);
             }
         }
 

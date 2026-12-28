@@ -1,6 +1,7 @@
 pub mod buffers;
 pub mod camera;
 pub mod config;
+pub mod debug_draw;
 pub mod frustum;
 pub mod hud;
 pub mod particles;
@@ -28,8 +29,10 @@ use crate::renderer::buffers::{
 };
 use crate::renderer::camera::Camera;
 use crate::renderer::config::{
-    HdrFormatChoice, RenderConfig, Telemetry, choose_depth_format, choose_hdr_format,
+    HdrFormatChoice, RenderConfig, RenderPreset, Telemetry, choose_depth_format,
+    choose_hdr_format,
 };
+use crate::renderer::debug_draw::{DebugDraw, DebugPushConstants, MAX_DEBUG_VERTICES};
 use crate::renderer::frustum::Frustum;
 use crate::renderer::hud::{Hud, HudPushConstants, HudVertex, MAX_HUD_QUADS, VERTICES_PER_QUAD};
 use crate::renderer::particles::{Emitter, ParticleSystem};
@@ -84,6 +87,8 @@ pub struct ShadowPushConstants {
 #[derive(Clone, Copy, Debug)]
 pub struct PostPushConstants {
     pub params: [f32; 4],
+    /// x enabled, y inverse width, z inverse height, w unused.
+    pub fxaa: [f32; 4],
 }
 
 #[repr(C)]
@@ -177,6 +182,7 @@ struct FrameResources {
     instance_buffer: GpuBuffer,
     instance_capacity: usize,
     hud_vertex_buffer: GpuBuffer,
+    debug_vertex_buffer: GpuBuffer,
 }
 
 struct DrawItem {
@@ -184,7 +190,6 @@ struct DrawItem {
     material_index: usize,
     model: Mat4,
     tint: [f32; 4],
-    distance_sq: f32,
 }
 
 struct DrawBatch {
@@ -363,6 +368,7 @@ pub struct Renderer {
     shadow_enabled: bool,
     shadow_override: Option<u32>,
     bloom_override: Option<u32>,
+    fxaa_override: Option<bool>,
     post_sets: Vec<vk::DescriptorSet>,
     depth_sampler: vk::Sampler,
     descriptor_pool: vk::DescriptorPool,
@@ -379,6 +385,7 @@ pub struct Renderer {
     mesh_groups: HashMap<String, Vec<usize>>,
     mesh_bounds: HashMap<String, Aabb>,
     hud: Hud,
+    debug_draw: DebugDraw,
     hud_font: GpuTexture,
     hud_font_set: vk::DescriptorSet,
     particles: ParticleSystem,
@@ -734,15 +741,20 @@ impl Renderer {
                 device.update_descriptor_sets(&[write], &[]);
             }
 
-            let state_size = config.max_particles as u64 * std::mem::size_of::<particles::Particle>() as u64;
+            let particle_storage_capacity = RenderPreset::Ultra
+                .render_config()
+                .max_particles
+                .max(config.max_particles);
+            let state_size = particle_storage_capacity as u64
+                * std::mem::size_of::<particles::Particle>() as u64;
             let gpu_particles_supported = config.use_compute_particles
                 && context.queue_supports_compute
                 && context.limits.max_per_stage_descriptor_storage_buffers >= 2
                 && context.limits.max_compute_work_group_invocations >= 1
                 && state_size <= context.limits.max_storage_buffer_range as u64
                 && context.limits.max_compute_work_group_count[0] > 0;
-            let particle_capacity = config.max_particles.max(1);
-            let particles = ParticleSystem::new(
+            let particle_capacity = particle_storage_capacity.max(1);
+            let mut particles = ParticleSystem::new(
                 device,
                 instance,
                 physical_device,
@@ -758,6 +770,7 @@ impl Renderer {
                 gpu_particles_supported,
                 config.depth_collision_enabled,
             );
+            particles.set_render_limits(config.max_particles, config.depth_collision_enabled);
 
             let command_buffers = device
                 .allocate_command_buffers(
@@ -817,6 +830,16 @@ impl Renderer {
                     hud_buffer_size,
                     vk::BufferUsageFlags::VERTEX_BUFFER,
                 );
+                let debug_buffer_size = (MAX_DEBUG_VERTICES
+                    * std::mem::size_of::<debug_draw::DebugVertex>())
+                    as vk::DeviceSize;
+                let debug_vertex_buffer = GpuBuffer::new_mapped(
+                    device,
+                    instance,
+                    physical_device,
+                    debug_buffer_size,
+                    vk::BufferUsageFlags::VERTEX_BUFFER,
+                );
                 frames.push(FrameResources {
                     command_buffer,
                     in_flight: fence,
@@ -826,6 +849,7 @@ impl Renderer {
                     instance_buffer,
                     instance_capacity,
                     hud_vertex_buffer,
+                    debug_vertex_buffer,
                 });
             }
 
@@ -861,6 +885,7 @@ impl Renderer {
                 shadow_enabled: initial_shadow > 0,
                 shadow_override: None,
                 bloom_override: None,
+                fxaa_override: None,
                 post_sets,
                 depth_sampler,
                 descriptor_pool,
@@ -877,6 +902,7 @@ impl Renderer {
                 mesh_groups,
                 mesh_bounds,
                 hud: Hud::new(),
+                debug_draw: DebugDraw::new(),
                 hud_font,
                 hud_font_set,
                 particles,
@@ -1124,10 +1150,12 @@ impl Renderer {
         self.model_base_y
     }
 
+    #[allow(dead_code)] // Public renderer stats query reserved for games and tools.
     pub fn mesh_count(&self) -> usize {
         self.meshes.len()
     }
 
+    #[allow(dead_code)] // Public renderer stats query reserved for games and tools.
     pub fn texture_count(&self) -> usize {
         self.textures.len()
     }
@@ -1136,6 +1164,7 @@ impl Renderer {
         self.window_size
     }
 
+    #[allow(dead_code)] // Public HUD read accessor kept alongside hud_mut.
     pub fn hud(&self) -> &Hud {
         &self.hud
     }
@@ -1148,14 +1177,62 @@ impl Renderer {
         self.telemetry
     }
 
+    #[allow(dead_code)] // Public render config API reserved for games and tools.
     pub fn render_config(&self) -> RenderConfig {
         self.config
     }
 
+    #[allow(dead_code)] // Public render config API reserved for games and tools.
     pub fn render_config_mut(&mut self) -> &mut RenderConfig {
         &mut self.config
     }
 
+    pub fn render_preset(&self) -> RenderPreset {
+        self.config.preset
+    }
+
+    /// Cycle Low -> Balanced -> Ultra and apply it once. Explicit hotkey
+    /// overrides are cleared so the new tier takes effect immediately.
+    pub fn cycle_render_preset(&mut self) -> RenderPreset {
+        let preset = self.config.preset.next();
+        self.apply_render_preset(preset);
+        preset
+    }
+
+    pub fn apply_render_preset(&mut self, preset: RenderPreset) {
+        let next = preset.render_config().sanitized();
+        self.config = next;
+        self.particles
+            .set_render_limits(next.max_particles, next.depth_collision_enabled);
+        self.shadow_override = None;
+        self.bloom_override = None;
+        self.fxaa_override = None;
+    }
+
+    pub fn fxaa_enabled(&self) -> bool {
+        self.telemetry.fxaa_enabled
+    }
+
+    #[allow(dead_code)] // Public FXAA setter reserved for game options menus.
+    pub fn set_fxaa_enabled(&mut self, enabled: bool) {
+        self.fxaa_override = Some(enabled);
+    }
+
+    pub fn toggle_fxaa(&mut self) {
+        let current = self.fxaa_override.unwrap_or(self.telemetry.fxaa_enabled);
+        self.fxaa_override = Some(!current);
+    }
+
+    #[allow(dead_code)] // Public DebugDraw read accessor kept alongside debug_draw_mut.
+    pub fn debug_draw(&self) -> &DebugDraw {
+        &self.debug_draw
+    }
+
+    pub fn debug_draw_mut(&mut self) -> &mut DebugDraw {
+        &mut self.debug_draw
+    }
+
+    #[allow(dead_code)] // Public particle accessor reserved for games and tools.
     pub fn particles_mut(&mut self) -> &mut ParticleSystem {
         &mut self.particles
     }
@@ -1171,6 +1248,7 @@ impl Renderer {
         self.particles.emit_burst(position, count, color, speed, life);
     }
 
+    #[allow(dead_code)] // Public particle API reserved for games and tools.
     pub fn set_particle_emitter(&mut self, emitter: Option<Emitter>) {
         self.particles.set_emitter(emitter);
     }
@@ -1199,6 +1277,7 @@ impl Renderer {
         self.shadow_override = Some(next);
     }
 
+    #[allow(dead_code)] // Public shadow quality setter reserved for options menus.
     pub fn set_shadow_resolution(&mut self, resolution: Option<u32>) {
         self.shadow_override = resolution.map(|value| if value == 0 { 0 } else { value.clamp(256, 4096) });
     }
@@ -1464,6 +1543,7 @@ impl Renderer {
         self.frames[parity].scene_ubo.write(bytes);
     }
 
+    #[allow(dead_code)] // Public entity-slice draw entry reserved for custom games.
     pub fn draw_frame(&mut self, entities: &[Entity]) {
         let environment = EnvironmentSettings::default();
         self.draw_scene(entities, &environment, &[]);
@@ -1486,10 +1566,18 @@ impl Renderer {
             return;
         }
 
-        // Effective render settings.
+        // Effective render settings. Hotkey overrides win, then explicit scene
+        // values that differ from defaults, then the active RenderPreset.
+        let env_default = EnvironmentSettings::default();
+        let scene_shadow = if environment.shadow_resolution != env_default.shadow_resolution {
+            Some(environment.shadow_resolution)
+        } else {
+            None
+        };
         let wanted_shadow = self
             .shadow_override
-            .unwrap_or(environment.shadow_resolution);
+            .or(scene_shadow)
+            .unwrap_or(self.config.shadow_resolution);
         let wanted_shadow = if wanted_shadow == 0 {
             0
         } else {
@@ -1506,10 +1594,19 @@ impl Renderer {
         } else {
             0
         };
+        let scene_bloom = if environment.bloom_mip_count != env_default.bloom_mip_count {
+            Some(environment.bloom_mip_count)
+        } else {
+            None
+        };
         let bloom_mips = self
             .bloom_override
-            .unwrap_or(environment.bloom_mip_count)
+            .or(scene_bloom)
+            .unwrap_or(self.config.bloom_mip_count)
             .min(MAX_BLOOM_MIPS as u32);
+        let fxaa_enabled = self
+            .fxaa_override
+            .unwrap_or(self.config.fxaa_enabled && environment.fxaa_enabled);
         let exposure = if environment.exposure.is_finite() && environment.exposure > 0.0 {
             environment.exposure.min(16.0)
         } else {
@@ -1585,7 +1682,6 @@ impl Renderer {
                 material_index,
                 model,
                 tint,
-                distance_sq,
             };
             if material.blend {
                 blend.push((item, distance_sq));
@@ -1877,6 +1973,18 @@ impl Renderer {
                 )
             };
             self.frames[parity].hud_vertex_buffer.write(hud_bytes);
+        }
+
+        let debug_vertices = self.debug_draw.vertices();
+        let debug_vertex_count = debug_vertices.len().min(MAX_DEBUG_VERTICES);
+        if debug_vertex_count > 0 {
+            let debug_bytes = unsafe {
+                std::slice::from_raw_parts(
+                    debug_vertices.as_ptr() as *const u8,
+                    debug_vertex_count * std::mem::size_of::<debug_draw::DebugVertex>(),
+                )
+            };
+            self.frames[parity].debug_vertex_buffer.write(debug_bytes);
         }
 
         // Particle slot timing: this parity renders every other frame.
@@ -2287,6 +2395,7 @@ impl Renderer {
                             0.0,
                             0.0,
                         ],
+                        fxaa: [0.0; 4],
                     };
                     let push_bytes = std::slice::from_raw_parts(
                         &push as *const PostPushConstants as *const u8,
@@ -2351,6 +2460,7 @@ impl Renderer {
                                 1.0,
                                 0.0,
                             ],
+                            fxaa: [0.0; 4],
                         };
                         let push_bytes = std::slice::from_raw_parts(
                             &push as *const PostPushConstants as *const u8,
@@ -2417,6 +2527,12 @@ impl Renderer {
                     if self.swapchain_is_srgb { 0.0 } else { 1.0 },
                     0.0,
                 ],
+                fxaa: [
+                    if fxaa_enabled { 1.0 } else { 0.0 },
+                    1.0 / swap_extent.width.max(1) as f32,
+                    1.0 / swap_extent.height.max(1) as f32,
+                    0.0,
+                ],
             };
             let post_bytes = std::slice::from_raw_parts(
                 &post_push as *const PostPushConstants as *const u8,
@@ -2431,6 +2547,34 @@ impl Renderer {
             );
             device.cmd_draw(cmd, 3, 1, 0, 0);
             draw_calls += 1;
+
+            if debug_vertex_count > 0 {
+                let debug_push = DebugPushConstants { view_proj };
+                let debug_push_bytes = std::slice::from_raw_parts(
+                    &debug_push as *const DebugPushConstants as *const u8,
+                    std::mem::size_of::<DebugPushConstants>(),
+                );
+                device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.pipeline.debug_line,
+                );
+                device.cmd_bind_vertex_buffers(
+                    cmd,
+                    0,
+                    std::slice::from_ref(&self.frames[parity].debug_vertex_buffer.buffer),
+                    &[0],
+                );
+                device.cmd_push_constants(
+                    cmd,
+                    self.pipeline.debug_layout,
+                    vk::ShaderStageFlags::VERTEX,
+                    0,
+                    debug_push_bytes,
+                );
+                device.cmd_draw(cmd, debug_vertex_count as u32, 1, 0, 0);
+                draw_calls += 1;
+            }
 
             if !hud_vertices.is_empty() {
                 let hud_push = HudPushConstants {
@@ -2521,6 +2665,7 @@ impl Renderer {
             bloom_mips,
             exposure,
             gpu_particles_enabled: particles_active,
+            fxaa_enabled,
             hdr_format: self.hdr_format.format,
         };
         self.frame_cursor = self.frame_cursor.wrapping_add(1);
@@ -2564,6 +2709,7 @@ impl Drop for Renderer {
                 frame.scene_ubo.destroy(device);
                 frame.instance_buffer.destroy(device);
                 frame.hud_vertex_buffer.destroy(device);
+                frame.debug_vertex_buffer.destroy(device);
             }
             for mesh in &self.meshes {
                 mesh.destroy(device);
@@ -2591,7 +2737,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<PushConstants>(), 64);
         assert_eq!(std::mem::size_of::<InstanceData>(), 80);
         assert_eq!(std::mem::size_of::<ShadowPushConstants>(), 64);
-        assert_eq!(std::mem::size_of::<PostPushConstants>(), 16);
+        assert_eq!(std::mem::size_of::<PostPushConstants>(), 32);
         assert_eq!(std::mem::size_of::<PointLightUniform>(), 32);
         assert_eq!(std::mem::size_of::<SceneUbo>(), 592);
         assert_eq!(std::mem::size_of::<HudPushConstants>(), 8);

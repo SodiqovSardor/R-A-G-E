@@ -67,6 +67,8 @@ pub struct Swapchain {
     pub views: Vec<vk::ImageView>,
     pub framebuffers: Vec<vk::Framebuffer>,
     pub extent: vk::Extent2D,
+    /// Public swapchain format metadata kept for games and tools.
+    #[allow(dead_code)]
     pub format: vk::Format,
 }
 

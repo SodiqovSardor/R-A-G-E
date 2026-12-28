@@ -4,12 +4,14 @@ use ash::{Device, vk};
 
 use crate::core::read_shader_bytes;
 use crate::renderer::buffers::Vertex;
+use crate::renderer::debug_draw::DebugVertex;
 use crate::renderer::hud::HudVertex;
 
 pub const PUSH_CONSTANT_SIZE: u32 = 64;
 pub const SHADOW_PUSH_CONSTANT_SIZE: u32 = 64;
-pub const POST_PUSH_CONSTANT_SIZE: u32 = 16;
+pub const POST_PUSH_CONSTANT_SIZE: u32 = 32;
 pub const HUD_PUSH_CONSTANT_SIZE: u32 = 8;
+pub const DEBUG_PUSH_CONSTANT_SIZE: u32 = 64;
 
 pub const CACHE_HEADER_SIZE: usize = 40;
 const CACHE_MAGIC: [u8; 4] = *b"RGPC";
@@ -133,6 +135,7 @@ pub struct Pipeline {
     pub post_layout: vk::PipelineLayout,
     pub bloom_layout: vk::PipelineLayout,
     pub hud_layout: vk::PipelineLayout,
+    pub debug_layout: vk::PipelineLayout,
     pub particle_layout: vk::PipelineLayout,
     /// Indexed by `(blend as usize) | ((mask as usize) << 1) | ((double_sided as usize) << 2)`.
     pub standard: [vk::Pipeline; 8],
@@ -146,6 +149,7 @@ pub struct Pipeline {
     pub bloom_downsample: vk::Pipeline,
     pub bloom_upsample: vk::Pipeline,
     pub hud: vk::Pipeline,
+    pub debug_line: vk::Pipeline,
 }
 
 pub struct PipelineConfig {
@@ -328,6 +332,10 @@ impl Pipeline {
             let hud_layout = make_pipeline_layout(
                 &[hud_font_set_layout],
                 Some((vk::ShaderStageFlags::VERTEX, HUD_PUSH_CONSTANT_SIZE)),
+            );
+            let debug_layout = make_pipeline_layout(
+                &[],
+                Some((vk::ShaderStageFlags::VERTEX, DEBUG_PUSH_CONSTANT_SIZE)),
             );
             let particle_layout = make_pipeline_layout(
                 &[particle_set_layout, particle_depth_set_layout],
@@ -720,6 +728,36 @@ impl Pipeline {
                 &hud_rasterization,
                 &depth_disabled,
                 &blend_blending,
+                vk::PrimitiveTopology::TRIANGLE_LIST,
+            );
+
+            // Debug line overlay: one LINE_LIST draw, depth off, swapchain pass.
+            let debug_vert = read_spv("debug_line.vert.spv");
+            let debug_frag = read_spv("debug_line.frag.spv");
+            let debug_binding = DebugVertex::binding_description();
+            let debug_attributes = DebugVertex::attribute_descriptions();
+            let debug_vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+                .vertex_binding_descriptions(std::slice::from_ref(&debug_binding))
+                .vertex_attribute_descriptions(&debug_attributes);
+            let debug_rasterization = vk::PipelineRasterizationStateCreateInfo::default()
+                .polygon_mode(vk::PolygonMode::LINE)
+                .cull_mode(vk::CullModeFlags::NONE)
+                .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+                .line_width(1.0);
+            let debug_line = create_vertex_pipeline(
+                device,
+                cache,
+                &debug_vert,
+                "debug_line.vert.spv",
+                &debug_frag,
+                "debug_line.frag.spv",
+                swapchain_render_pass,
+                debug_layout,
+                &debug_vertex_input,
+                &debug_rasterization,
+                &depth_disabled,
+                &blend_blending,
+                vk::PrimitiveTopology::LINE_LIST,
             );
             let _ = empty_vertex_input;
 
@@ -742,6 +780,7 @@ impl Pipeline {
                 post_layout,
                 bloom_layout,
                 hud_layout,
+                debug_layout,
                 particle_layout,
                 standard,
                 shadow,
@@ -754,6 +793,7 @@ impl Pipeline {
                 bloom_downsample,
                 bloom_upsample,
                 hud,
+                debug_line,
             }
         }
     }
@@ -768,6 +808,7 @@ impl Pipeline {
 
     pub unsafe fn destroy(&self, device: &Device) {
         unsafe {
+            device.destroy_pipeline(self.debug_line, None);
             device.destroy_pipeline(self.hud, None);
             device.destroy_pipeline(self.bloom_upsample, None);
             device.destroy_pipeline(self.bloom_downsample, None);
@@ -782,6 +823,7 @@ impl Pipeline {
                 device.destroy_pipeline(pipeline, None);
             }
             device.destroy_pipeline_layout(self.particle_layout, None);
+            device.destroy_pipeline_layout(self.debug_layout, None);
             device.destroy_pipeline_layout(self.hud_layout, None);
             device.destroy_pipeline_layout(self.bloom_layout, None);
             device.destroy_pipeline_layout(self.post_layout, None);
@@ -818,6 +860,7 @@ unsafe fn create_vertex_pipeline(
     rasterization: &vk::PipelineRasterizationStateCreateInfo,
     depth_stencil: &vk::PipelineDepthStencilStateCreateInfo,
     color_blending: &vk::PipelineColorBlendStateCreateInfo,
+    topology: vk::PrimitiveTopology,
 ) -> vk::Pipeline {
     unsafe {
         let vert_module = device
@@ -843,7 +886,7 @@ unsafe fn create_vertex_pipeline(
                 .name(c"main"),
         ];
         let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            .topology(topology);
         let viewport_state = vk::PipelineViewportStateCreateInfo::default()
             .viewport_count(1)
             .scissor_count(1);
@@ -908,6 +951,7 @@ unsafe fn create_fullscreen_vertex_pipeline(
             &rasterization,
             depth_stencil,
             color_blending,
+            vk::PrimitiveTopology::TRIANGLE_LIST,
         )
     }
 }

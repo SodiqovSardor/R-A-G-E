@@ -24,6 +24,7 @@ impl Default for Transform {
 }
 
 impl Transform {
+    #[allow(dead_code)] // Public builder helper reserved for games and tests.
     pub fn from_position(position: Vec3) -> Self {
         Self {
             position,
@@ -73,6 +74,7 @@ impl Transform {
         Mat4::from_scale_rotation_translation(self.scale, self.rotation_quat(), self.position)
     }
 
+    #[allow(dead_code)] // Public orientation helper reserved for games.
     pub fn forward(&self) -> Vec3 {
         self.rotation_quat() * Vec3::NEG_Z
     }

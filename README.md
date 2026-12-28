@@ -32,13 +32,18 @@ without an editor, GUI framework or heavy ECS dependency.
 - Handles keyboard, mouse, scroll and pointer capture input.
 - Plays music and sound effects through `rodio` when an audio device is
   available; otherwise logs warnings and runs silently. Sound effects can be
-  cached in memory, and master volume and mute are supported.
+  cached in memory, and master volume and mute are supported. Spatial helpers
+  add distance rolloff, stereo pan, per-key cooldowns and pitch variation.
 - Runs real 3D rigid-body physics with `oxijolt` (Jolt Physics 5.7): boxes,
   spheres, capsules and static triangle meshes, real torque/inertia, friction,
   restitution, damping, CCD, sensors/triggers, raycasts, fixed/point/hinge
   constraints, sleeping stacks and quaternion orientation.
 - Keeps pure-math helpers for AABB, ray intersections, sphere tests and
   gravity, which Orb Rush uses for its player controller.
+- Renders analytic sky-IBL specular reflections, rotated 9-tap Poisson PCF
+  shadows, inline post-ACES FXAA and named `RenderPreset` quality tiers.
+- Provides a lean wireframe `DebugDraw` overlay for physics colliders and
+  raycasts, plus toggleable FXAA and preset controls in the demo.
 - Includes Orb Rush, a 60-second first-person arena test game, and a demo
   game showing lights, fog, model loading, animated entities, pause, scene
   save/load, cursor capture and audio.
@@ -58,7 +63,10 @@ without an editor, GUI framework or heavy ECS dependency.
   possible. On CPUs without AVX (or when using `JOLTC_PREBUILT=off`), a
   native Jolt build needs CMake 3.20+, GCC/Clang and `libstdc++`. The
   prebuilt Jolt archive for x86_64 uses AVX instructions; CPUs that only
-  support SSE4.2 must build Jolt from source.
+  support SSE4.2 must build Jolt from source. The repository
+  `.cargo/config.toml` sets `JOLTC_PREBUILT=off` and the SSE4.2 CMake
+  toolchain by default, so plain `cargo build` and `cargo test` are safe on
+  this CPU. AVX machines can override the values from the shell.
 
 ## Build and run
 
@@ -70,20 +78,22 @@ Compile the shaders first. The executable reads
 cargo run --release
 ```
 
-On a CPU without AVX, build Jolt from source with the SSE4.2 toolchain file
-instead of the prebuilt archive:
+Plain `cargo build` and `cargo test` use the committed `.cargo/config.toml`
+to build Jolt from source with the SSE4.2 toolchain (`cmake/jolt-no-avx.cmake`).
+Make sure `cmake` 3.31.x is on `PATH`. AVX machines can override the settings
+from the shell, for example to use the prebuilt archive:
 
 ```sh
-JOLTC_PREBUILT=off CMAKE_TOOLCHAIN_FILE="$PWD/cmake/jolt-no-avx.cmake" cargo build --release
+JOLTC_PREBUILT=on cargo build --release
 ```
 
 `oxijolt` links Jolt and `joltc` statically into the `rage` executable; no
 extra Jolt `.so` file is needed in `dist/rage-linux-wayland/`. The only
 non-system runtime library added by physics is `libstdc++` (the standard C++
 runtime). `oxijolt` is licensed under MIT OR Apache-2.0; bundled
-Jolt Physics is MIT licensed (Copyright 2021 Jorrit Rouwe). There is no
-`THIRD_PARTY_LICENSES` file in this repository; see the crate and Jolt
-licenses for redistribution terms.
+Jolt Physics is MIT licensed (Copyright 2021 Jorrit Rouwe). Symphonia is
+licensed MPL-2.0. `THIRD_PARTY_LICENSES.txt` lists the runtime crates and
+license texts; `./package.sh` copies it into `dist/rage-linux-wayland/`.
 
 Orb Rush starts by default. Select a game with `--game`:
 
@@ -111,10 +121,12 @@ Build a portable release folder with compiled shaders and assets:
 ./package.sh
 ```
 
-The script compiles the shaders, runs `cargo build --release`, and stages
-`rage`, `shaders/*.spv` and `assets/` in `dist/rage-linux-wayland/`. The
-packaged binary works from any working directory because asset and shader
-lookups check the executable directory after the working directory.
+The script requires `cmake` on `PATH` and fails early with an install hint
+when it is missing. It compiles the shaders, runs `cargo build --release`, and
+stages `rage`, `shaders/*.spv`, `assets/` and `THIRD_PARTY_LICENSES.txt` in
+`dist/rage-linux-wayland/`. The packaged binary works from any working
+directory because asset and shader lookups check the executable directory
+after the working directory.
 
 The tests cover math helpers, fixed timestep behavior, input state, physics
 intersections, Jolt rigid-body behavior (off-center torque, sleeping stacks,
@@ -153,6 +165,9 @@ a shader source changes.
 | `F` | Spawn a tumbling rigid-body cube ahead of the camera (CCD on) |
 | `E` | Jolt raycast from the camera center; punch dynamic hits at the exact hit point (real torque) |
 | `O` | Spawn a 3-layer pyramid of 14 rigid-body cubes (9 + 4 + 1) |
+| `F2` | Cycle `RenderPreset`: Low -> Balanced -> Ultra |
+| `F3` | Toggle wireframe `DebugDraw` physics colliders (with last `E` raycast hit line/normal for ~1s) |
+| `F4` | Toggle inline FXAA |
 | `F5` | Save scene JSON to `assets/scenes/demo_scene.json` |
 | `F9` | Load scene JSON from `assets/scenes/demo_scene.json` |
 | `M` | Toggle background music |
@@ -270,9 +285,18 @@ decode from RAM. The audio API provides:
 - `set_master_volume(volume)` / `master_volume() -> f32`
 - `set_music_volume(volume)` / `set_sfx_volume(volume)`
 - `toggle_mute() -> bool` / `is_muted() -> bool`
+- `Audio::spatial_params(source_pos, listener_pos, listener_right, ref_distance, max_distance) -> (gain, pan)`
+- `play_sfx_at(path, volume, source_pos, listener_pos, listener_right, ref_distance, max_distance) -> bool`
+- `play_sfx_varied(path, volume, cooldown_key, cooldown_secs, pitch_variation) -> bool`
 
 Volume values are clamped to `0.0..=2.0`. Mute silences active music
 immediately and blocks new sound effects. Unmute restores the configured volume.
+`spatial_params` is pure CPU math with smooth clamped rolloff, equal-power
+stereo pan and a zero-distance guard. `play_sfx_at` applies that gain and pan
+through rodio's `ChannelVolume` mixer; using `ChannelVolume` keeps the exact
+computed gain and avoids adding rodio `Spatial`'s own inverse-square attenuation
+twice. `play_sfx_varied` adds a per-key cooldown and small pitch variation so
+rapid physics impacts do not clip or sound robotic.
 
 ### HUD
 
@@ -426,12 +450,19 @@ requests another redraw.
 - Device-local meshes uploaded through a reusable staging buffer
 - Optional pipeline cache saved to the cache directory with a device UUID key
 - Output passes: shadow map -> HDR scene (sky, PBR, particles) -> bloom -> ACES
-  tone-mapped composite -> HUD overlay on the sRGB swapchain
+  tone-mapped composite with inline FXAA -> DebugDraw line overlay -> HUD on
+  the sRGB swapchain
 - glTF Cook-Torrance PBR with metallic/roughness, normal, emissive and
-  occlusion maps, plus alpha-mask specialization
-- Directional PCF shadow map at 2048, 4096 or off, with texel snapping
+  occlusion maps, plus alpha-mask specialization; analytic sky-IBL specular
+  reflections share the procedural sky gradient and sun lobe with the sky dome
+- Directional 9-tap Poisson PCF shadow map rotated by interleaved gradient
+  noise, with texel snapping, explicit UV bounds checks and smooth edge fade
 - Procedural sky, `R16G16B16A16_SFLOAT` HDR target when supported, 0..5 bloom
-  mips and exposure control
+  mips, exposure control, inline tone-mapped FXAA and named `RenderPreset`
+  tiers (`Low`, `Balanced`, `Ultra`)
+- Wireframe `DebugDraw` overlay: one `LINE_LIST` draw in the swapchain pass,
+  depth test off, alpha blended, double-buffered mapped vertex buffers, capped
+  at 16,384 lines/32,768 vertices
 - Compute particles: double-buffered SSBOs, atomic compaction, indirect draw
   and optional depth collision; computed in a Vulkan compute queue when present
 - Frustum culling, sorted opaque draws, draw batching and instancing through a
@@ -445,7 +476,7 @@ requests another redraw.
 - Swapchain image count clamp, composite alpha selection, MAILBOX preferred
   with FIFO fallback, and graphics+compute queue preference
 - Five standard material pipelines plus shadow, sky, particle, fullscreen,
-  bloom downsample/upsample, post and HUD pipelines
+  bloom downsample/upsample, post, debug-line and HUD pipelines
 - Resize destroys and recreates surface-dependent targets, framebuffers,
   descriptor sets and command buffers; `0x0` extents are ignored cleanly
 - Validation layer `VK_LAYER_KHRONOS_validation` is requested in debug builds

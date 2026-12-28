@@ -1,0 +1,3 @@
+[env]
+JOLTC_PREBUILT = "off"
+CMAKE_TOOLCHAIN_FILE = { value = "cmake/jolt-no-avx.cmake", relative = true }

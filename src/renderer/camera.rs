@@ -96,6 +96,7 @@ impl Camera {
 
     /// Ray from the camera eye through a screen pixel.
     /// Screen coordinates use a top-left origin with y pointing down.
+    #[allow(dead_code)] // Public picking helper reserved for games.
     pub fn screen_point_to_ray(
         &self,
         screen_x: f32,
@@ -132,6 +133,7 @@ impl Camera {
     }
 
     /// Smoothly move the eye to `target + offset` and look at `target`.
+    #[allow(dead_code)] // Public follow-camera helper reserved for games.
     pub fn follow_target(&mut self, target: Vec3, offset: Vec3, dt: f32, smoothing: f32) {
         let desired = target + offset;
         let dt = dt.max(0.0);

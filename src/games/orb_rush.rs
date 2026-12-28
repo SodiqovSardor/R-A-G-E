@@ -688,7 +688,18 @@ impl Game for OrbRushGame {
         if !collected.is_empty() {
             self.last_event = format!("ORB +{ORB_SCORE}");
             if self.has_pickup_sfx {
-                ctx.audio.play_sfx(PICKUP_SFX, 0.85);
+                let listener = self.player_center + Vec3::Y * PLAYER_EYE_OFFSET;
+                let yaw = ctx.renderer.camera().yaw;
+                let listener_right = Vec3::new(yaw.cos(), 0.0, -yaw.sin());
+                ctx.audio.play_sfx_at(
+                    PICKUP_SFX,
+                    0.85,
+                    collected[0],
+                    listener,
+                    listener_right,
+                    2.0,
+                    30.0,
+                );
             }
         }
 
@@ -737,7 +748,13 @@ impl Game for OrbRushGame {
                     if zap_pressed {
                         let ray = ctx.renderer.camera().center_ray();
                         if self.zap_hazard(&ray) && self.has_hit_sfx {
-                            ctx.audio.play_sfx(HIT_SFX, 0.9);
+                            ctx.audio.play_sfx_varied(
+                                HIT_SFX,
+                                0.9,
+                                Some("zap"),
+                                0.08,
+                                0.07,
+                            );
                         }
                     }
 

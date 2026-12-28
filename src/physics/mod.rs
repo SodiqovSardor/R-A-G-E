@@ -34,6 +34,7 @@ impl Aabb {
         }
     }
 
+    #[allow(dead_code)] // Public AABB helper reserved for games and tests.
     pub fn from_points(points: impl IntoIterator<Item = Vec3>) -> Self {
         let mut min = Vec3::splat(f32::INFINITY);
         let mut max = Vec3::splat(f32::NEG_INFINITY);
@@ -53,10 +54,12 @@ impl Aabb {
         }
     }
 
+    #[allow(dead_code)] // Public AABB helper reserved for games and tests.
     pub fn center(&self) -> Vec3 {
         (self.min + self.max) * 0.5
     }
 
+    #[allow(dead_code)] // Public AABB helper reserved for games and tests.
     pub fn half_extents(&self) -> Vec3 {
         (self.max - self.min) * 0.5
     }
@@ -69,10 +72,12 @@ impl Aabb {
         self.min.is_finite() && self.max.is_finite() && self.min.cmple(self.max).all()
     }
 
+    #[allow(dead_code)] // Public AABB helper reserved for games and tests.
     pub fn contains_point(&self, point: Vec3) -> bool {
         point.cmpge(self.min).all() && point.cmple(self.max).all()
     }
 
+    #[allow(dead_code)] // Public AABB helper reserved for games and tests.
     pub fn intersects(&self, other: &Aabb) -> bool {
         self.min.cmple(other.max).all() && self.max.cmpge(other.min).all()
     }
@@ -89,6 +94,7 @@ impl Aabb {
         }
     }
 
+    #[allow(dead_code)] // Public AABB helper reserved for games and tests.
     pub fn translated(&self, offset: Vec3) -> Aabb {
         Aabb {
             min: self.min + offset,
@@ -113,6 +119,7 @@ impl Aabb {
     }
 
     /// Push `self` out of `other` along the axis with the smallest overlap.
+    #[allow(dead_code)] // Public collision helper reserved for games and tests.
     pub fn minimum_translation_vector(&self, other: &Aabb) -> Option<Vec3> {
         let overlap = self.max.min(other.max) - self.min.max(other.min);
         if overlap.x <= 0.0 || overlap.y <= 0.0 || overlap.z <= 0.0 {
@@ -243,10 +250,12 @@ impl Sphere {
         }
     }
 
+    #[allow(dead_code)] // Public collision helper reserved for games and tests.
     pub fn contains_point(&self, point: Vec3) -> bool {
         self.center.distance_squared(point) <= self.radius * self.radius
     }
 
+    #[allow(dead_code)] // Public collision helper reserved for games and tests.
     pub fn intersects_aabb(&self, aabb: &Aabb) -> bool {
         let closest = self.center.clamp(aabb.min, aabb.max);
         self.center.distance_squared(closest) <= self.radius * self.radius
@@ -308,6 +317,7 @@ impl Sphere {
 }
 
 /// Integrate scalar gravity into a velocity and position for one step.
+#[allow(dead_code)] // Public physics helper reserved for games and tests.
 pub fn apply_gravity(position: &mut Vec3, velocity: &mut Vec3, gravity: f32, dt: f32) {
     velocity.y -= gravity * dt;
     *position += *velocity * dt;
@@ -371,6 +381,7 @@ pub fn entity_world_shape(entity: &Entity) -> Option<WorldColliderShape> {
     }
 }
 
+#[allow(dead_code)] // Public world-collider query reserved for games and tools.
 pub fn collider_world_aabb(entity: &Entity) -> Option<Aabb> {
     match entity_world_shape(entity)? {
         WorldColliderShape::Box(aabb) => Some(aabb),
@@ -412,6 +423,7 @@ pub struct RayHit {
 /// world, steps one fixed step, writes poses and velocities back, and returns
 /// the new contact events. New game code should own a persistent
 /// [`PhysicsWorld`] instead.
+#[allow(dead_code)] // Public compatibility entry point reserved for legacy game code.
 pub fn step_physics(world: &mut World, fixed_dt: f32, gravity: f32) -> Vec<CollisionEvent> {
     let mut physics = PhysicsWorld::new();
     if !physics.is_available() {

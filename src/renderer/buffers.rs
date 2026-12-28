@@ -421,6 +421,7 @@ impl GpuBuffer {
     }
 }
 
+#[allow(dead_code)] // Public mapped-memory upload helper reserved for game asset tools.
 pub unsafe fn upload_to_buffer(
     device: &Device,
     memory: vk::DeviceMemory,

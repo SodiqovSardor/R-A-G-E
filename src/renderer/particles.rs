@@ -75,6 +75,7 @@ impl Default for Emitter {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
+#[allow(dead_code)] // Public frame telemetry fields kept for games and diagnostics.
 pub struct ParticleFrameInfo {
     pub spawn_count: u32,
     pub spawn_start: u32,
@@ -96,7 +97,10 @@ struct ParticleSlot {
 }
 
 pub struct ParticleSystem {
+    /// Active simulated particle limit (can be changed at runtime by presets).
     capacity: u32,
+    /// Allocated buffer capacity, sized for the largest preset.
+    storage_capacity: u32,
     max_spawn: usize,
     workgroup_size: u32,
     gpu_supported: bool,
@@ -132,6 +136,7 @@ impl ParticleSystem {
             println!("GPU particles disabled: device or config does not support compute particles.");
             return Self {
                 capacity,
+                storage_capacity: capacity,
                 max_spawn,
                 workgroup_size: workgroup_size.max(1),
                 gpu_supported: false,
@@ -326,6 +331,7 @@ impl ParticleSystem {
 
             Self {
                 capacity,
+                storage_capacity: capacity,
                 max_spawn,
                 workgroup_size: workgroup_size.max(1),
                 gpu_supported: true,
@@ -351,10 +357,25 @@ impl ParticleSystem {
         }
     }
 
+    #[allow(dead_code)] // Public particle query reserved for diagnostics.
     pub fn workgroup_size(&self) -> u32 {
         self.workgroup_size
     }
 
+    /// Change the active particle limit and depth-collision toggle without
+    /// reallocating GPU storage. Buffers are sized for the largest preset.
+    pub fn set_render_limits(&mut self, capacity: u32, depth_collision_enabled: bool) {
+        let capacity = capacity.clamp(1, self.storage_capacity.max(1));
+        self.capacity = capacity;
+        self.max_spawn = (capacity as usize).min(PARTICLE_MAX_SPAWN_PER_FRAME);
+        self.depth_collision_enabled = depth_collision_enabled;
+        for slot in &mut self.slots {
+            slot.cursor %= capacity;
+            slot.pending_spawns.truncate(self.max_spawn);
+        }
+    }
+
+    #[allow(dead_code)] // Public particle API (also wrapped by Renderer::set_particle_emitter).
     pub fn set_emitter(&mut self, emitter: Option<Emitter>) {
         self.emitter = emitter;
     }
@@ -511,6 +532,7 @@ impl ParticleSystem {
         }
     }
 
+    #[allow(dead_code)] // Public particle query reserved for diagnostics.
     pub fn depth_frame_valid(&self) -> bool {
         self.depth_frame_valid
     }
@@ -747,6 +769,7 @@ mod tests {
     fn disabled_particle_system_emits_without_crashing() {
         let mut system = ParticleSystem {
             capacity: 1024,
+            storage_capacity: 1024,
             max_spawn: 1024,
             workgroup_size: 256,
             gpu_supported: false,
@@ -762,5 +785,28 @@ mod tests {
         assert!(!system.is_enabled());
         assert_eq!(system.active_capacity(), 0);
         assert_eq!(system.alive_readback(0), 0);
+    }
+
+    #[test]
+    fn render_limits_update_active_capacity_and_depth_collision() {
+        let mut system = ParticleSystem {
+            capacity: 1024,
+            storage_capacity: 4096,
+            max_spawn: 1024,
+            workgroup_size: 256,
+            gpu_supported: true,
+            slots: Vec::new(),
+            emitter: None,
+            depth_collision_enabled: true,
+            depth_frame_valid: false,
+            rng: 1,
+            time: 0.0,
+        };
+        system.set_render_limits(2048, false);
+        assert_eq!(system.active_capacity(), 2048);
+        assert!(!system.depth_collision_enabled);
+        system.set_render_limits(999_999, true);
+        assert_eq!(system.active_capacity(), 4096);
+        assert!(system.depth_collision_enabled);
     }
 }
