@@ -399,14 +399,28 @@ pub fn collider_world_sphere(entity: &Entity) -> Option<Sphere> {
     }
 }
 
-/// Collision contact reported by [`step_physics`].
+/// Collision contact reported by [`step_physics`] and [`PhysicsWorld::step`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CollisionEvent {
     pub a: EntityId,
     pub b: EntityId,
     pub is_trigger: bool,
     pub normal: Vec3,
+    /// Overlap along `normal` in metres (0 for trigger contacts).
     pub penetration: f32,
+    /// First manifold contact point in world space (metres), when Jolt reported one.
+    pub contact_point: Option<Vec3>,
+    /// Relative closing speed along `normal` from the Jolt body velocities before
+    /// this step, in metres per second (>= 0). 0 for trigger contacts.
+    pub impact_speed: f32,
+}
+
+/// Despawn an entity from the world and remove its Jolt body immediately.
+/// Returns true when the entity existed and was removed from the world.
+pub fn despawn_entity(world: &mut World, physics: &mut PhysicsWorld, id: EntityId) -> bool {
+    let removed = world.despawn(id);
+    physics.unregister_entity(id);
+    removed
 }
 
 /// Result of a world raycast.

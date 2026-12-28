@@ -29,6 +29,11 @@ layout(std140, set = 0, binding = 0) uniform SceneUBO {
 struct Instance {
     mat4 model;
     vec4 tint;
+    // x metallic override (< 0 keeps material), y roughness override (< 0 keeps material),
+    // z emissive override flag, w unused.
+    vec4 surface_override;
+    // rgb emissive override (linear HDR).
+    vec4 emissive_override;
 };
 
 layout(std430, set = 0, binding = 1) readonly buffer Instances {
@@ -47,6 +52,8 @@ layout(location = 1) out vec3 frag_normal;
 layout(location = 2) out vec3 frag_color;
 layout(location = 3) out vec2 frag_uv;
 layout(location = 4) out float frag_tint_alpha;
+layout(location = 5) flat out vec4 frag_surface_override;
+layout(location = 6) flat out vec4 frag_emissive_override;
 
 void main() {
     Instance inst = instance_data.instances[gl_InstanceIndex];
@@ -72,4 +79,6 @@ void main() {
     frag_color = in_color * inst.tint.rgb;
     frag_uv = in_uv;
     frag_tint_alpha = inst.tint.a;
+    frag_surface_override = inst.surface_override;
+    frag_emissive_override = inst.emissive_override;
 }

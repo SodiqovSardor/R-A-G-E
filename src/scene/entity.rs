@@ -11,6 +11,20 @@ pub const MESH_KEY_PLANE: &str = "builtin:plane";
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct EntityId(pub u64);
 
+/// Optional per-entity PBR overrides. `None` fields keep the mesh material.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MaterialOverride {
+    /// Metallic factor in `0..=1` overriding the material value.
+    #[serde(default)]
+    pub metallic: Option<f32>,
+    /// Roughness factor in `0..=1` overriding the material value.
+    #[serde(default)]
+    pub roughness: Option<f32>,
+    /// Emissive RGB (linear, HDR allowed) replacing the material emissive.
+    #[serde(default)]
+    pub emissive: Option<[f32; 3]>,
+}
+
 pub(crate) fn default_tint() -> [f32; 4] {
     [1.0, 1.0, 1.0, 1.0]
 }
@@ -132,6 +146,7 @@ pub struct Entity {
     pub angular_velocity: Vec3,
     pub restitution: f32,
     pub lifetime: Option<f32>,
+    pub material_override: Option<MaterialOverride>,
 }
 
 impl Entity {
@@ -150,6 +165,7 @@ impl Entity {
             angular_velocity: default_velocity(),
             restitution: default_restitution(),
             lifetime: None,
+            material_override: None,
         }
     }
 
@@ -202,6 +218,11 @@ impl Entity {
         self.lifetime = lifetime;
         self
     }
+
+    pub fn with_material_override(mut self, material_override: MaterialOverride) -> Self {
+        self.material_override = Some(material_override);
+        self
+    }
 }
 
 /// Serializable entity record used by [`crate::scene::world::SceneData`].
@@ -232,6 +253,9 @@ pub struct EntityData {
     pub restitution: f32,
     #[serde(default)]
     pub lifetime: Option<f32>,
+    /// Optional per-entity PBR overrides; old scenes omit it.
+    #[serde(default)]
+    pub material_override: Option<MaterialOverride>,
     /// Legacy integer mesh id accepted when reading older scene files.
     #[serde(rename = "mesh_id", default, skip_serializing)]
     pub legacy_mesh_id: Option<usize>,
@@ -252,6 +276,7 @@ impl EntityData {
             angular_velocity: entity.angular_velocity,
             restitution: entity.restitution,
             lifetime: entity.lifetime,
+            material_override: entity.material_override,
             legacy_mesh_id: None,
         }
     }

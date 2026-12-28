@@ -136,6 +136,12 @@ impl Input {
         self.keys_pressed.contains(&key)
     }
 
+    /// Return true once for a pending key press and clear that edge, so later
+    /// substeps and `update` in the same frame do not see it again.
+    pub fn consume_key_pressed(&mut self, key: KeyCode) -> bool {
+        self.keys_pressed.remove(&key)
+    }
+
     #[allow(dead_code)] // Public edge-triggered input query reserved for games.
     pub fn key_released(&self, key: KeyCode) -> bool {
         self.keys_released.contains(&key)
@@ -250,5 +256,26 @@ mod tests {
         assert!(!input.mouse_pressed(MouseButton::Right));
         input.handle_mouse_button(MouseButton::Right, ElementState::Released);
         assert!(input.mouse_released(MouseButton::Right));
+    }
+
+    #[test]
+    fn consume_key_pressed_fires_once_across_fixed_substeps_and_update() {
+        let mut input = Input::default();
+        input.handle_key_code(KeyCode::Space, ElementState::Pressed, false);
+
+        // First fixed substep jumps and consumes the edge.
+        assert!(input.consume_key_pressed(KeyCode::Space));
+        // Later substeps and update do not see the same press again.
+        assert!(!input.consume_key_pressed(KeyCode::Space));
+        assert!(!input.key_pressed(KeyCode::Space));
+        assert!(!input.consume_key_pressed(KeyCode::Space));
+        // The key is still held until release.
+        assert!(input.key_held(KeyCode::Space));
+
+        // A new press in a later frame works again.
+        input.end_frame();
+        input.handle_key_code(KeyCode::Space, ElementState::Released, false);
+        input.handle_key_code(KeyCode::Space, ElementState::Pressed, false);
+        assert!(input.consume_key_pressed(KeyCode::Space));
     }
 }

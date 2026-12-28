@@ -43,6 +43,8 @@ layout(location = 1) in vec3 frag_normal;
 layout(location = 2) in vec3 frag_color;
 layout(location = 3) in vec2 frag_uv;
 layout(location = 4) in float frag_tint_alpha;
+layout(location = 5) flat in vec4 frag_surface_override;
+layout(location = 6) flat in vec4 frag_emissive_override;
 
 layout(location = 0) out vec4 out_color;
 
@@ -230,6 +232,12 @@ void main() {
     float occlusion = mix(1.0, texture(u_occlusion, frag_uv).r, clamp(pc.surface_params.w, 0.0, 1.0));
     float metallic = clamp(pc.surface_params.x * mr.b, 0.0, 1.0);
     float roughness = clamp(pc.surface_params.y * mr.g, 0.04, 1.0);
+    if (frag_surface_override.x >= 0.0) {
+        metallic = clamp(frag_surface_override.x, 0.0, 1.0);
+    }
+    if (frag_surface_override.y >= 0.0) {
+        roughness = clamp(frag_surface_override.y, 0.04, 1.0);
+    }
 
     vec3 N = normalize(frag_normal);
     if (!gl_FrontFacing) {
@@ -240,6 +248,9 @@ void main() {
     vec3 V = normalize(scene.camera_pos.xyz - frag_world_pos);
     vec3 f0 = mix(vec3(0.04), albedo, metallic);
     vec3 emissive = pc.emissive_unlit.rgb * texture(u_emissive, frag_uv).rgb;
+    if (frag_surface_override.z > 0.5) {
+        emissive = max(frag_emissive_override.rgb, vec3(0.0));
+    }
 
     vec3 color;
     if (pc.emissive_unlit.w > 0.5) {

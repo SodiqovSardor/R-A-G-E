@@ -12,6 +12,12 @@ pub trait Game {
     fn fixed_update(&mut self, _ctx: &mut EngineContext, _fixed_dt: f32) {}
     fn render(&mut self, _ctx: &mut EngineContext) {}
     fn on_focus_lost(&mut self, _ctx: &mut EngineContext) {}
+    /// Called on a non-repeat Escape press before the key reaches `ctx.input`.
+    /// Return true when handled; return false to let the runner exit. Defaults
+    /// to `handles_escape()`.
+    fn on_escape(&mut self, _ctx: &mut EngineContext) -> bool {
+        self.handles_escape()
+    }
     /// Return true when the game handles Escape itself (for example pause)
     /// instead of the runner exiting on Escape.
     fn handles_escape(&self) -> bool {
@@ -31,14 +37,26 @@ pub trait Game {
 | `audio` | `Audio` | optional rodio output; safe when missing |
 | `exit_requested` | `bool` | set `true` in `update` to exit after the frame |
 
+`EngineContext::set_cursor_captured(&mut self, captured: bool) -> bool` updates
+the Wayland window grab/visibility and `ctx.input` together, returning true
+only when capture was granted. Use it instead of calling the two separately.
+
 Input helpers on `ctx.input`: `key_held`, `key_pressed`, `key_released`,
-`mouse_held`, `mouse_pressed`, `mouse_released`, `is_key_down`, `axis_2d`,
-`vertical_axis`, fields `cursor_pos`, `mouse_delta`, `scroll_delta`,
-`cursor_valid`; `set_cursor_captured(bool)` and `is_cursor_captured()`.
+`consume_key_pressed`, `mouse_held`, `mouse_pressed`, `mouse_released`,
+`is_key_down`, `axis_2d`, `vertical_axis`, fields `cursor_pos`,
+`mouse_delta`, `scroll_delta`, `cursor_valid`; `set_cursor_captured(bool)` and
+`is_cursor_captured()`.
+
+`key_pressed` stays true for every `fixed_update` substep and `update` in the
+same frame. `consume_key_pressed(key)` returns true once and clears that edge,
+so a jump in `fixed_update` and UI advance in `update` never see the same
+press twice.
 
 The runner calls `on_focus_lost` after clearing input and releasing the cursor.
-Unless `handles_escape()` returns `true`, an `Escape` press exits the process
-before reaching `ctx.input`. `CloseRequested` always exits.
+On a non-repeat `Escape` press the runner calls `game.on_escape(ctx)`; if it
+returns `false`, the process exits before the key reaches `ctx.input`. The
+default returns `handles_escape()`, so old games keep their behavior.
+`CloseRequested` always exits.
 
 ## Runner and `--game`
 
@@ -50,13 +68,14 @@ pub enum GameChoice {
     OrbRush,
     Demo,
     Template,
+    Monolith,
 }
 ```
 
 - `--game <name>` or `--game=<name>`; unknown values and no flag select
   `OrbRush` (default).
 - `"orb-rush"` -> `OrbRushGame`, `"demo"` -> `DemoGame`, `"template"` ->
-  `TemplateGame`.
+  `TemplateGame`, `"monolith"` -> `MonolithGame`.
 - `run_game<G: Game>(game)` builds a Wayland-only event loop
   (`.with_wayland()`), sets `ControlFlow::Poll`, and runs `App<G>`.
 - `App::resumed` creates the window and `Renderer` inside `catch_unwind`, then
@@ -67,9 +86,13 @@ To register a new game, add a variant to `GameChoice`, add its arm in
 
 ## `Camera` (`src/renderer/camera.rs`)
 
-Fields (defaults): `eye (0, 2, 5)`, `yaw 0.0`, `pitch -0.2`,
+Fields (defaults): `eye (0, 2, 5)`, `yaw 0.0`, `pitch -0.2`, `roll 0.0`,
 `fov_y_radians 60 deg`, `near 0.1`, `far 100.0`, `aspect 16/9`,
-`move_speed 4.0`, `mouse_sensitivity 0.0025`.
+`move_speed 4.0`, `mouse_sensitivity 0.0025`, `offset: CameraOffset`.
+`CameraOffset` (all default 0) has `pitch`, `yaw`, `roll`, `fov` (additive
+radians) and `position: Vec3` (additive eye shake). Offsets apply in
+`view_projection`, `forward` and `center_ray`; base fields stay unchanged.
+`roll` rotates the view's up vector around the forward axis.
 
 | Helper | Signature | Purpose |
 |--------|-----------|---------|
@@ -77,7 +100,7 @@ Fields (defaults): `eye (0, 2, 5)`, `yaw 0.0`, `pitch -0.2`,
 | `forward` | `fn forward(&self) -> Vec3` | Unit look direction from yaw/pitch |
 | `look` | `fn look(&mut self, dx: f32, dy: f32)` | Mouse look; pitch clamped to +/- (PI/2 - 0.01) |
 | `update` | `fn update(&mut self, input: &Input, dt: f32)` | WASD horizontal, Space/Shift vertical flight |
-| `view_projection` | `fn view_projection(&self) -> Mat4` | `perspective_rh_vk * look_at_rh` |
+| `view_projection` | `fn view_projection(&self) -> Mat4` | `perspective_rh_vk * look_at_rh` with effective eye, pitch/yaw, roll and FOV |
 | `center_ray` | `fn center_ray(&self) -> Ray` | Ray from `eye` through screen center |
 | `screen_point_to_ray` | `fn screen_point_to_ray(&self, screen_x: f32, screen_y: f32, width: f32, height: f32) -> Ray` | Pixel ray, top-left origin, Y down |
 | `look_at` | `fn look_at(&mut self, target: Vec3)` | Aim at a world point without moving `eye` |

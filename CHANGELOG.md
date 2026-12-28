@@ -1,5 +1,55 @@
 # Changelog
 
+## 2026-12-28 — Engine follow-up: review sharp edges from Prototype 1
+
+### Added
+- Per-entity PBR overrides: `MaterialOverride { metallic, roughness, emissive }`
+  on `Entity` / `EntityData` (`#[serde(default)]`, builder
+  `with_material_override`). Passed through `InstanceData` (112 bytes,
+  `surface_override` + `emissive_override`) to `standard.vert/frag` with `flat`
+  overrides; un-overridden entities keep the mesh material and draw batching.
+- `renderer::MAX_POINT_LIGHTS = 8`, used by `SceneUbo`, light upload and MONOLITH.
+- `CollisionEvent::contact_point: Option<Vec3>` (world metres) and
+  `impact_speed: f32` (relative closing speed along the normal from pre-step
+  Jolt velocities, m/s; 0 for triggers).
+- `World::update` now returns expired `EntityId`s, plus
+  `physics::despawn_entity(&mut World, &mut PhysicsWorld, EntityId)` for one-call
+  despawn + Jolt unregister.
+- `Input::consume_key_pressed`, `Game::on_escape(&mut self, &mut EngineContext)
+  -> bool` (defaults to `handles_escape()`), and
+  `EngineContext::set_cursor_captured(bool)` to keep window and input capture in
+  sync.
+- `Camera::roll` and `Camera::offset: CameraOffset` (`pitch`, `yaw`, `roll`,
+  `fov`, `position`) applied in view/projection/rays without changing base
+  fields.
+- `core::asset_exists`, `Audio::preload_sfx_optional` (silent `false` on missing
+  optional files), and `Hud::panel`, `Hud::text_centered`,
+  `Hud::text_shadow_centered`.
+
+### Changed
+- `src/games/monolith.rs` migrated to the new APIs: metallic/roughness pillars,
+  HDR emissive cores, optional SFX preload (no missing-wav spam), contact-point
+  impact audio with `impact_speed`, `despawn_entity`, additive camera recoil,
+  `Hud::panel`/`text_centered`, synchronized cursor capture, and Escape pause
+  during play with Escape exit on Menu/Victory/GameOver.
+- `docs/prototype-1-friction.md` marks fixed items resolved and lists remaining
+  design limits; `docs/` pages updated for the new APIs and GPU layout.
+- `template`, `demo` and `orb-rush` behavior is unchanged; old scene JSON loads
+  with `material_override = None`.
+
+### Verification
+- `./build_shaders.sh`: all shaders compile under `glslc --target-env=vulkan1.1`.
+- `cargo build`: 0 warnings.
+- `cargo test`: 113 passed, 0 failed (101 previous + 12 new tests).
+- Debug smokes (`--game monolith`, `template`, `demo`, `orb-rush`): 4 seconds,
+  exit 124, zero Vulkan validation lines, zero `monolith_*.wav` warnings, book
+  GLB loaded in all runs.
+- `./package.sh`: exit 0, 0 build warnings, `THIRD_PARTY_LICENSES.txt` present;
+  packaged `--game monolith` ran 4 seconds from `/tmp` with exit 124, zero
+  validation lines and zero wav warnings; `dist/` removed.
+- Not checked interactively: live play feel, HUD layout on screen, real audio
+  playback, and per-material appearance on screen.
+
 ## 2026-12-28 — Prototype 1: MONOLITH (`--game monolith`)
 
 ### Added

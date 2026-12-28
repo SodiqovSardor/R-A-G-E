@@ -148,6 +148,26 @@ impl Audio {
         }
     }
 
+    /// Cache a sound effect only when the file exists; missing optional files
+    /// return false without logging a warning.
+    pub fn preload_sfx_optional(&mut self, relative_path: &str) -> bool {
+        if !crate::core::asset_exists(relative_path) {
+            return false;
+        }
+        let path = crate::core::asset_path(relative_path);
+        let key = path.to_string_lossy().into_owned();
+        if self.sfx_cache.contains_key(&key) {
+            return true;
+        }
+        match crate::core::read_asset_bytes(&key) {
+            Ok(bytes) => {
+                self.sfx_cache.insert(key, Arc::from(bytes));
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     /// Compute distance rolloff and equal-power pan for a positional source.
     /// Returns `(gain, pan)` where gain is in `0..=1` and pan is in `-1..=1`
     /// (`-1` = left, `+1` = right). A source at the listener is full gain,
@@ -535,5 +555,27 @@ mod tests {
         assert_eq!(audio.sfx_cache.get(&key).unwrap().as_ref(), b"raw-test-bytes");
         assert!(audio.preload_sfx(&path.to_string_lossy()));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn preload_sfx_optional_skips_missing_files_quietly() {
+        let mut audio = silent_audio();
+        assert!(!audio.preload_sfx_optional("audio/definitely_missing_rage_sfx.wav"));
+        assert!(audio.sfx_cache.is_empty());
+
+        let path = std::env::temp_dir().join(format!(
+            "rage_sfx_optional_test_{}_{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::write(&path, b"optional-bytes").unwrap();
+        let key = path.to_string_lossy().into_owned();
+        assert!(audio.preload_sfx_optional(&key));
+        assert_eq!(audio.sfx_cache.get(&key).unwrap().as_ref(), b"optional-bytes");
+        let _ = std::fs::remove_file(&path);
+        assert!(!audio.preload_sfx_optional("audio/definitely_missing_rage_sfx.wav"));
     }
 }

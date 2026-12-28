@@ -445,6 +445,18 @@ impl PhysicsWorld {
             }
         }
 
+        // Record body velocities before the solve so new contacts can report a
+        // closing speed along the contact normal.
+        let pre_step_velocities: HashMap<EntityId, Vec3> = self
+            .bodies
+            .iter()
+            .filter_map(|(id, record)| {
+                jolt.body(record.body)
+                    .ok()
+                    .map(|body| (*id, from_oxi(body.linear_velocity())))
+            })
+            .collect();
+
         match jolt.step(dt) {
             Ok(report) => {
                 if !report.is_complete() {
@@ -494,12 +506,24 @@ impl PhysicsWorld {
             } else {
                 Vec3::Y
             };
+            let contact_point = manifold.points.first().map(|point| {
+                (from_rvec(point.point_on1) + from_rvec(point.point_on2)) * 0.5
+            });
+            let impact_speed = if is_trigger {
+                0.0
+            } else {
+                let va = pre_step_velocities.get(&a).copied().unwrap_or(Vec3::ZERO);
+                let vb = pre_step_velocities.get(&b).copied().unwrap_or(Vec3::ZERO);
+                (va - vb).dot(normal).abs()
+            };
             events.push(CollisionEvent {
                 a,
                 b,
                 is_trigger,
                 normal,
                 penetration: manifold.penetration_depth.max(0.0),
+                contact_point,
+                impact_speed,
             });
         }
 
@@ -1397,6 +1421,65 @@ mod tests {
         assert!(!physics.contains_entity(box_id));
         assert_eq!(physics.body_count(), 0);
         assert!(physics.raycast(&ray, 10.0, None).is_none());
+    }
+
+    #[test]
+    fn collision_event_reports_contact_point_and_impact_speed() {
+        let mut world = World::new();
+        world.spawn_entity(static_floor(-5.0, 5.0));
+        let cube = world.spawn_entity(
+            Entity::new(
+                Transform::from_translation_rotation_scale(
+                    Vec3::new(0.0, 0.4, 0.0),
+                    Vec3::ZERO,
+                    Vec3::ONE,
+                ),
+                0,
+            )
+            .with_collider(box_collider([0.5, 0.5, 0.5], false))
+            .with_velocity(Vec3::new(0.0, -5.0, 0.0)),
+        );
+        let cube_id = world.entities()[cube].id;
+        let mut physics = PhysicsWorld::new();
+        physics.sync_from_world(&world);
+        let events = physics.step(&mut world, 1.0 / 60.0, 9.81);
+        let event = events
+            .iter()
+            .find(|event| !event.is_trigger && (event.a == cube_id || event.b == cube_id))
+            .expect("non-trigger contact event");
+        let point = event.contact_point.expect("Jolt contact point");
+        assert!(point.is_finite());
+        assert!(point.y.abs() < 0.8, "contact point {point:?} near y=0");
+        assert!(
+            event.impact_speed > 4.0 && event.impact_speed < 7.0,
+            "impact speed should reflect the pre-step closing velocity, got {}",
+            event.impact_speed
+        );
+        for trigger_event in events.iter().filter(|event| event.is_trigger) {
+            assert_eq!(trigger_event.impact_speed, 0.0);
+        }
+    }
+
+    #[test]
+    fn despawn_entity_removes_jolt_body_immediately() {
+        let mut world = World::new();
+        let box_entity = world.spawn_entity(
+            Entity::new(Transform::default(), 0)
+                .with_collider(box_collider([0.5, 0.5, 0.5], true)),
+        );
+        let box_id = world.entities()[box_entity].id;
+        let mut physics = PhysicsWorld::new();
+        physics.sync_from_world(&world);
+        let ray = Ray::new(Vec3::new(0.0, 0.0, 3.0), Vec3::NEG_Z);
+        assert!(physics.raycast(&ray, 10.0, None).is_some());
+
+        // One call keeps world and Jolt in sync: no stale body and no ray hit.
+        assert!(crate::physics::despawn_entity(&mut world, &mut physics, box_id));
+        assert!(world.entity_by_id(box_id).is_none());
+        assert!(!physics.contains_entity(box_id));
+        assert_eq!(physics.body_count(), 0);
+        assert!(physics.raycast(&ray, 10.0, None).is_none());
+        assert!(!crate::physics::despawn_entity(&mut world, &mut physics, box_id));
     }
 
     #[test]

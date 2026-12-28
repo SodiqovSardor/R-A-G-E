@@ -519,6 +519,50 @@ impl Hud {
         self.text(x, y, scale, color, text);
     }
 
+    /// Translucent filled panel with a crisp 1 px outline (5 quads).
+    pub fn panel(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        fill_color: [f32; 4],
+        outline_color: [f32; 4],
+    ) {
+        if w <= 0.0 || h <= 0.0 || !w.is_finite() || !h.is_finite() {
+            return;
+        }
+        self.rect(x, y, w, h, fill_color);
+        self.rect_outline(x, y, w, h, 1.0, outline_color);
+    }
+
+    /// Draw text horizontally centered in a screen of width `screen_w`.
+    pub fn text_centered(
+        &mut self,
+        screen_w: f32,
+        y: f32,
+        scale: f32,
+        color: [f32; 4],
+        text: &str,
+    ) {
+        let (width, _) = self.measure_text(scale, text);
+        self.text((screen_w - width) * 0.5, y, scale, color, text);
+    }
+
+    /// Shadowed text horizontally centered in a screen of width `screen_w`.
+    #[allow(dead_code)] // Public HUD helper reserved for games.
+    pub fn text_shadow_centered(
+        &mut self,
+        screen_w: f32,
+        y: f32,
+        scale: f32,
+        color: [f32; 4],
+        text: &str,
+    ) {
+        let (width, _) = self.measure_text(scale, text);
+        self.text_shadow((screen_w - width) * 0.5, y, scale, color, text);
+    }
+
     pub fn measure_text(&self, scale: f32, text: &str) -> (f32, f32) {
         if scale <= 0.0 || !scale.is_finite() || text.is_empty() {
             return (0.0, 0.0);
@@ -625,6 +669,26 @@ mod tests {
         assert_eq!(hud.measure_text(2.0, "AB"), (32.0, 16.0));
         assert_eq!(hud.measure_text(1.0, "A\nBCD"), (24.0, 16.0));
         assert_eq!(hud.measure_text(1.0, ""), (0.0, 0.0));
+    }
+
+    #[test]
+    fn panel_and_centered_text_helpers_push_expected_quads() {
+        let mut panel = Hud::new();
+        panel.panel(10.0, 20.0, 100.0, 40.0, [0.0, 0.0, 0.0, 0.5], [1.0; 4]);
+        assert_eq!(panel.quad_count(), 5);
+        // Zero or invalid sizes draw nothing.
+        panel.panel(0.0, 0.0, 0.0, 10.0, [1.0; 4], [1.0; 4]);
+        assert_eq!(panel.quad_count(), 5);
+
+        let mut centered = Hud::new();
+        centered.text_centered(100.0, 12.0, 1.0, [1.0; 4], "AB");
+        assert_eq!(centered.quad_count(), 2);
+        assert!((centered.vertices()[0].pos[0] - 42.0).abs() < 1e-4);
+        assert!((centered.vertices()[0].pos[1] - 12.0).abs() < 1e-4);
+
+        let mut shadow = Hud::new();
+        shadow.text_shadow_centered(100.0, 12.0, 1.0, [1.0; 4], "AB");
+        assert_eq!(shadow.quad_count(), 4);
     }
 
     #[test]

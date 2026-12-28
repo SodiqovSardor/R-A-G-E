@@ -64,6 +64,11 @@ pub fn asset_path(relative: &str) -> PathBuf {
     resolve_asset_path(relative, cwd.as_deref(), exe_dir.as_deref(), manifest_dir)
 }
 
+/// Return true when a file exists through the asset lookup layer.
+pub fn asset_exists(relative: &str) -> bool {
+    asset_path(relative).is_file()
+}
+
 /// Resolve a compiled shader path for development and packaged builds.
 pub fn shader_path(file_name: &str) -> PathBuf {
     let manifest_default = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -161,6 +166,16 @@ pub struct EngineContext {
     pub exit_requested: bool,
 }
 
+impl EngineContext {
+    /// Capture or release the pointer on the window and keep `self.input` in
+    /// sync with the result. Returns true only when capture was granted.
+    pub fn set_cursor_captured(&mut self, captured: bool) -> bool {
+        let captured = crate::core::window::set_cursor_captured(&self.window, captured);
+        self.input.set_cursor_captured(captured);
+        captured
+    }
+}
+
 /// Application/game callbacks driven by the engine event loop.
 pub trait Game {
     fn init(&mut self, _ctx: &mut EngineContext) {}
@@ -168,6 +183,13 @@ pub trait Game {
     fn fixed_update(&mut self, _ctx: &mut EngineContext, _fixed_dt: f32) {}
     fn render(&mut self, _ctx: &mut EngineContext) {}
     fn on_focus_lost(&mut self, _ctx: &mut EngineContext) {}
+    /// Called on a non-repeat Escape press before the key reaches `ctx.input`.
+    /// Return true when the game handled it; return false to let the runner
+    /// exit. Defaults to [`Self::handles_escape`], so existing games keep their
+    /// previous behavior.
+    fn on_escape(&mut self, _ctx: &mut EngineContext) -> bool {
+        self.handles_escape()
+    }
     /// Return true when the game handles Escape itself (for example pause)
     /// instead of the runner exiting on Escape.
     fn handles_escape(&self) -> bool {
@@ -221,6 +243,27 @@ mod tests {
     fn read_asset_and_shader_bytes_report_missing_files() {
         assert!(read_asset_bytes("models/definitely_missing_rage_file.glb").is_err());
         assert!(read_shader_bytes("definitely_missing_rage_file.spv").is_err());
+    }
+
+    #[test]
+    fn asset_exists_checks_files_quietly() {
+        assert!(!asset_exists("models/definitely_missing_rage_file.glb"));
+        assert!(asset_exists(
+            "models/Closed Green Book. by Viyan_Yeah_me - oj3R7trZ1T.glb"
+        ));
+        let path = std::env::temp_dir().join(format!(
+            "rage_asset_exists_test_{}_{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::write(&path, b"x").unwrap();
+        let key = path.to_string_lossy().into_owned();
+        assert!(asset_exists(&key));
+        let _ = std::fs::remove_file(&path);
+        assert!(!asset_exists(&key));
     }
 
     #[test]

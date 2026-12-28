@@ -11,7 +11,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use crate::core::time::Time;
-use crate::core::window::{WindowConfig, create_window, set_cursor_captured};
+use crate::core::window::{WindowConfig, create_window};
 use crate::core::{EngineContext, Game};
 use crate::games::demo::DemoGame;
 use crate::games::monolith::MonolithGame;
@@ -119,7 +119,8 @@ impl<G: Game> ApplicationHandler for App<G> {
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state == ElementState::Pressed
                     && event.physical_key == PhysicalKey::Code(KeyCode::Escape)
-                    && !game.handles_escape()
+                    && !event.repeat
+                    && !game.on_escape(ctx)
                 {
                     event_loop.exit();
                     return;
@@ -139,8 +140,7 @@ impl<G: Game> ApplicationHandler for App<G> {
             }
             WindowEvent::Focused(false) => {
                 ctx.input.on_focus_lost();
-                ctx.input.set_cursor_captured(false);
-                let _ = set_cursor_captured(&ctx.window, false);
+                ctx.set_cursor_captured(false);
                 game.on_focus_lost(ctx);
             }
             WindowEvent::Resized(size) => {

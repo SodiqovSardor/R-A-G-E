@@ -34,7 +34,7 @@
 | Struct | Size (bytes) | Where |
 |--------|--------------|-------|
 | `Vertex` | 44 | `renderer/buffers.rs` (`pos/color/normal` f32x3 + `uv` f32x2) |
-| `InstanceData` | 80 | `renderer/mod.rs` |
+| `InstanceData` | 112 | `renderer/mod.rs` (`model` 64, `tint` 16, `surface_override` 16, `emissive_override` 16) |
 | `PushConstants` | 64 | `renderer/mod.rs` (vertex + fragment) |
 | `ShadowPushConstants` | 64 | `renderer/mod.rs` (vertex) |
 | `PostPushConstants` | 32 | `renderer/mod.rs` (fragment; also bloom range) |
@@ -50,8 +50,18 @@
 Pipeline push-constant range constants (`renderer/pipeline.rs`):
 `PUSH_CONSTANT_SIZE = 64`, `SHADOW_PUSH_CONSTANT_SIZE = 64`,
 `POST_PUSH_CONSTANT_SIZE = 32`, `HUD_PUSH_CONSTANT_SIZE = 8`,
-`DEBUG_PUSH_CONSTANT_SIZE = 64`. `SceneUbo` has 8 `PointLightUniform`s; extra
-point lights are serialized but not rendered.
+`DEBUG_PUSH_CONSTANT_SIZE = 64`. `SceneUbo` has `MAX_POINT_LIGHTS` (8)
+`PointLightUniform`s; extra point lights are serialized but not rendered.
+`renderer::MAX_POINT_LIGHTS = 8` is the public constant matching the shaders'.
+
+`InstanceData` layout (`std430` in `standard.vert` and `shadow.vert`): `mat4
+model`, `vec4 tint`, `vec4 surface_override` (`x` metallic override, `y`
+roughness override, negative keeps the material value; `z` emissive override
+flag; `w` unused), `vec4 emissive_override` (linear HDR rgb). `standard.vert`
+passes `surface_override`/`emissive_override` with `flat` outputs at locations
+5 and 6; `standard.frag` applies them after material texture sampling. Both
+vertex shaders declare the full 112-byte struct so instance strides match.
+Un-overridden entities write `[-1, -1, 0, 0]` / `[0, 0, 0, 0]`.
 
 ## Capability checks and fallbacks
 

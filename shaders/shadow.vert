@@ -8,6 +8,8 @@ layout(location = 3) in vec2 in_uv;
 struct Instance {
     mat4 model;
     vec4 tint;
+    vec4 surface_override;
+    vec4 emissive_override;
 };
 
 layout(std430, set = 0, binding = 1) readonly buffer Instances {

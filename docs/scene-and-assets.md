@@ -18,16 +18,17 @@ Fields: `entities: Vec<Entity>`, `environment: EnvironmentSettings`,
 | `entities` / `entities_mut` | Slice access |
 | `add_point_light` | Pushes a `PointLight`, returns index (renderer uploads first 8) |
 | `set_phase` / `is_playing` | Phase control; only `Playing` updates world animations |
-| `update` | `fn update(&mut self, dt: f32)` advances spin and lifetimes while playing |
+| `update` | `fn update(&mut self, dt: f32) -> Vec<EntityId>` advances spin and lifetimes while playing; returns ids expired this call |
 | `to_scene_data` / `to_scene_data_with` | Serialize; `_with` maps `mesh_id` to key |
 | `from_scene_data` / `from_scene_data_with` | Deserialize; `_with` resolves non-builtin keys |
 | `save_scene` / `save_scene_with` | Write JSON, creating parent directories |
 | `load_scene` / `load_scene_with` | Read JSON and resolve mesh keys |
 
-`update(dt)`: returns immediately unless `is_playing()`. Adds `entity.spin * dt`
-to Euler `rotation`, subtracts `dt` from `lifetime`, then removes entities whose
-lifetime reached 0. Call `sync_from_world`/`step` so Jolt drops despawned
-bodies.
+`update(dt)`: returns an empty vec unless `is_playing()`. Adds `entity.spin * dt`
+to Euler `rotation`, subtracts `dt` from `lifetime`, removes entities whose
+lifetime reached 0, and returns their `EntityId`s. Call `sync_from_world`/`step`
+so Jolt drops despawned bodies, or use `physics::despawn_entity` for an
+immediate one-call despawn + unregister.
 
 `EntityId(pub u64)` is monotonic and never reused. `World::new()` starts at 1;
 `Entity::new` starts with `EntityId(0)` and `spawn_entity` replaces it.
@@ -35,7 +36,14 @@ bodies.
 `Entity` fields: `id: EntityId`, `name: String`, `tag: String`,
 `transform: Transform`, `mesh_id: usize`, `tint: [f32; 4]`, `visible: bool`,
 `spin: Vec3`, `collider: Option<Collider>`, `velocity: Vec3`,
-`angular_velocity: Vec3`, `restitution: f32`, `lifetime: Option<f32>`.
+`angular_velocity: Vec3`, `restitution: f32`, `lifetime: Option<f32>`,
+`material_override: Option<MaterialOverride>`.
+
+`MaterialOverride` fields (all `Option`, default `None`): `metallic: Option<f32>`
+(`0..=1`), `roughness: Option<f32>` (`0..=1`/min 0.04 in shader),
+`emissive: Option<[f32; 3]>` (linear HDR RGB replacing material emissive).
+`None` fields keep the mesh material. Un-overridden entities render exactly like
+before with no extra draw calls.
 
 Builder methods on `Entity` (`Entity::new(transform, mesh_id)` starts with empty
 name/tag, white tint, visible, no collider/velocity/lifetime):
@@ -51,13 +59,15 @@ name/tag, white tint, visible, no collider/velocity/lifetime):
 .with_angular_velocity(Vec3)
 .with_restitution(f32)
 .with_lifetime(Option<f32>)
+.with_material_override(MaterialOverride)
 ```
 
 `EntityData` (serialized form) defaults: `name = ""`, `tag = ""`,
 `transform` required, `mesh_key = ""`, `tint = [1, 1, 1, 1]`, `visible = true`,
 `spin = [0, 0, 0]`, `collider = None`, `velocity = [0, 0, 0]`,
-`angular_velocity = [0, 0, 0]`, `restitution = 0.0`, `lifetime = None`.
-Legacy `mesh_id` is accepted on read (`legacy_mesh_id`) and never written.
+`angular_velocity = [0, 0, 0]`, `restitution = 0.0`, `lifetime = None`,
+`material_override = None`. Legacy `mesh_id` is accepted on read
+(`legacy_mesh_id`) and never written.
 `effective_mesh_key()` returns `mesh_key` if non-empty, else the legacy
 `mesh_id` mapped through `builtin_mesh_key`, else `builtin:cube`.
 
@@ -122,6 +132,7 @@ warning and falls back to `builtin:cube`.
 | `resolve_asset_path(relative, cwd, exe_dir, manifest_dir) -> PathBuf` | Absolute returned as-is. Relative checked as `<root>/assets/<rel>` (or `<root>/<rel>` if it already starts with `assets`) in order cwd, exe dir, then manifest default |
 | `asset_path(relative: &str) -> PathBuf` | `resolve_asset_path` with current dir, exe dir, `CARGO_MANIFEST_DIR` |
 | `shader_path(file_name: &str) -> PathBuf` | Checks cwd `shaders/`, exe `shaders/`, then manifest `shaders/` |
+| `asset_exists(relative: &str) -> bool` | Quiet check through `asset_path` (`is_file()`) |
 | `read_asset_bytes(relative_path: &str) -> Result<Vec<u8>, String>` | Reads through `asset_path` |
 | `read_shader_bytes(relative_path: &str) -> Result<Vec<u8>, String>` | Reads compiled `.spv` through `shader_path` |
 | `cache_path_in(filename, xdg_cache_home, local_app_data, home, fallback_dir) -> PathBuf` | Pure precedence helper: `XDG_CACHE_HOME`, `LOCALAPPDATA`, `HOME/.cache`, `<fallback_dir>/.cache`; empty env values skipped |
@@ -194,7 +205,7 @@ Backward compatibility: entity/environment/collider fields use
 `#[serde(default)]` / default functions. Old files may omit `tag`, `mesh_key`
 (using legacy `"mesh_id": 0|1|2`), `orientation`, `shadow_resolution`,
 `bloom_mip_count`, `exposure`, `fxaa_enabled`, `velocity`, `angular_velocity`,
-`restitution`, `lifetime` and the new collider material fields. Missing values
+`restitution`, `lifetime`, `material_override` and the collider material fields. Missing values
 use the defaults listed above. `GamePhase` is snake_case: `menu`, `playing`,
 `paused`, `game_over`, `victory`.
 

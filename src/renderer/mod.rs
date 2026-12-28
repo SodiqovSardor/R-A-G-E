@@ -43,13 +43,17 @@ use crate::renderer::shadow::{
 };
 use crate::renderer::swapchain::{Swapchain, choose_surface_format, is_srgb_format};
 use crate::renderer::vulkan_context::VulkanContext;
-use crate::scene::entity::{Entity, MESH_KEY_CUBE, MESH_KEY_PLANE, MESH_KEY_SPHERE};
+use crate::scene::entity::{
+    Entity, MaterialOverride, MESH_KEY_CUBE, MESH_KEY_PLANE, MESH_KEY_SPHERE,
+};
 use crate::scene::world::{EnvironmentSettings, PointLight, World};
 
 pub const CUBE_MESH: usize = 0;
 pub const SPHERE_MESH: usize = 1;
 pub const PLANE_MESH: usize = 2;
 pub const MAX_FRAMES_IN_FLIGHT: usize = 2;
+/// Maximum point lights uploadable per frame (matches `PointLightData[8]` in the shaders).
+pub const MAX_POINT_LIGHTS: usize = 8;
 pub const INSTANCE_STRESS_COUNT: usize = 20 * 16 * 16;
 const SHADOW_HALF_EXTENT: f32 = 22.0;
 const BLOOM_STRENGTH: f32 = 0.12;
@@ -75,6 +79,43 @@ pub struct PushConstants {
 pub struct InstanceData {
     pub model: Mat4,
     pub tint: [f32; 4],
+    /// x metallic override (< 0 keeps material), y roughness override (< 0 keeps
+    /// material), z emissive override flag, w unused.
+    pub surface_override: [f32; 4],
+    /// Linear HDR emissive override when `surface_override.z > 0.5`.
+    pub emissive_override: [f32; 4],
+}
+
+/// Convert an optional entity material override into the two instance columns.
+/// Negative values mean "keep the mesh material value".
+fn material_override_columns(
+    material_override: Option<MaterialOverride>,
+) -> ([f32; 4], [f32; 4]) {
+    let Some(override_) = material_override else {
+        return ([-1.0, -1.0, 0.0, 0.0], [0.0; 4]);
+    };
+    let metallic = override_
+        .metallic
+        .filter(|value| value.is_finite())
+        .unwrap_or(-1.0);
+    let roughness = override_
+        .roughness
+        .filter(|value| value.is_finite())
+        .unwrap_or(-1.0);
+    let emissive = override_
+        .emissive
+        .filter(|rgb| rgb.iter().all(|value| value.is_finite()));
+    (
+        [
+            metallic,
+            roughness,
+            if emissive.is_some() { 1.0 } else { 0.0 },
+            0.0,
+        ],
+        emissive
+            .map(|rgb| [rgb[0], rgb[1], rgb[2], 0.0])
+            .unwrap_or([0.0; 4]),
+    )
 }
 
 #[repr(C)]
@@ -113,7 +154,7 @@ pub struct SceneUbo {
     pub light_count: [i32; 4],
     pub shadow_params: [f32; 4],
     pub sky_params: [f32; 4],
-    pub point_lights: [PointLightUniform; 8],
+    pub point_lights: [PointLightUniform; MAX_POINT_LIGHTS],
 }
 
 impl Default for SceneUbo {
@@ -131,7 +172,7 @@ impl Default for SceneUbo {
             light_count: [0; 4],
             shadow_params: [0.0, 0.0, 0.0, 0.0],
             sky_params: [0.0; 4],
-            point_lights: [PointLightUniform::default(); 8],
+            point_lights: [PointLightUniform::default(); MAX_POINT_LIGHTS],
         }
     }
 }
@@ -190,6 +231,8 @@ struct DrawItem {
     material_index: usize,
     model: Mat4,
     tint: [f32; 4],
+    surface_override: [f32; 4],
+    emissive_override: [f32; 4],
 }
 
 struct DrawBatch {
@@ -1512,9 +1555,13 @@ impl Renderer {
             0.0,
             0.0,
         ];
-        let light_count = lights.len().min(8);
+        let light_count = lights.len().min(MAX_POINT_LIGHTS);
         ubo.light_count = [light_count as i32, 0, 0, 0];
-        for (slot, light) in ubo.point_lights.iter_mut().zip(lights.iter().take(8)) {
+        for (slot, light) in ubo
+            .point_lights
+            .iter_mut()
+            .zip(lights.iter().take(MAX_POINT_LIGHTS))
+        {
             slot.pos_radius = [
                 light.position.x,
                 light.position.y,
@@ -1651,6 +1698,8 @@ impl Renderer {
                             model: Mat4,
                             world_aabb: Aabb,
                             tint: [f32; 4],
+                            surface_override: [f32; 4],
+                            emissive_override: [f32; 4],
                             material_index: usize,
                             materials: &[Material],
                             meshes: &[GpuMesh],
@@ -1682,6 +1731,8 @@ impl Renderer {
                 material_index,
                 model,
                 tint,
+                surface_override,
+                emissive_override,
             };
             if material.blend {
                 blend.push((item, distance_sq));
@@ -1709,11 +1760,15 @@ impl Renderer {
                 .transform
                 .transform_bounds(mesh.local_bounds.min, mesh.local_bounds.max);
             let world_aabb = Aabb::from_min_max(aabb_min, aabb_max);
+            let (surface_override, emissive_override) =
+                material_override_columns(entity.material_override);
             collect_item(
                 entity.mesh_id,
                 model,
                 world_aabb,
                 entity.tint,
+                surface_override,
+                emissive_override,
                 material_index,
                 &self.materials,
                 &self.meshes,
@@ -1765,6 +1820,8 @@ impl Renderer {
                     model,
                     world_aabb,
                     palette[index % palette.len()],
+                    [-1.0, -1.0, 0.0, 0.0],
+                    [0.0; 4],
                     0,
                     &self.materials,
                     &self.meshes,
@@ -1811,6 +1868,8 @@ impl Renderer {
                 main_instances.push(InstanceData {
                     model: item.model,
                     tint: item.tint,
+                    surface_override: item.surface_override,
+                    emissive_override: item.emissive_override,
                 });
                 if let Some(last) = main_batches.last_mut() {
                     if last.pipeline_key == pipeline_key
@@ -1850,7 +1909,12 @@ impl Renderer {
         let mut shadow_batches: Vec<ShadowBatch> = Vec::new();
         for (double_sided, mesh_id, model, tint) in shadow_items {
             let local = shadow_instances.len() as u32;
-            shadow_instances.push(InstanceData { model, tint });
+            shadow_instances.push(InstanceData {
+                model,
+                tint,
+                surface_override: [-1.0, -1.0, 0.0, 0.0],
+                emissive_override: [0.0; 4],
+            });
             if let Some(last) = shadow_batches.last_mut() {
                 if last.double_sided == double_sided && last.mesh_id == mesh_id {
                     last.count += 1;
@@ -2735,7 +2799,8 @@ mod tests {
     #[test]
     fn gpu_struct_sizes_match_shader_layout() {
         assert_eq!(std::mem::size_of::<PushConstants>(), 64);
-        assert_eq!(std::mem::size_of::<InstanceData>(), 80);
+        assert_eq!(std::mem::size_of::<InstanceData>(), 112);
+        assert_eq!(MAX_POINT_LIGHTS, 8);
         assert_eq!(std::mem::size_of::<ShadowPushConstants>(), 64);
         assert_eq!(std::mem::size_of::<PostPushConstants>(), 32);
         assert_eq!(std::mem::size_of::<PointLightUniform>(), 32);
@@ -2743,6 +2808,37 @@ mod tests {
         assert_eq!(std::mem::size_of::<HudPushConstants>(), 8);
         assert_eq!(std::mem::size_of::<HudVertex>(), 32);
         assert_eq!(std::mem::size_of::<ParticleUniform>(), 256);
+    }
+
+    #[test]
+    fn material_override_columns_use_sentinels_when_absent() {
+        let (surface, emissive) = material_override_columns(None);
+        assert_eq!(surface, [-1.0, -1.0, 0.0, 0.0]);
+        assert_eq!(emissive, [0.0; 4]);
+
+        let (surface, emissive) = material_override_columns(Some(MaterialOverride {
+            metallic: Some(0.85),
+            roughness: Some(0.28),
+            emissive: None,
+        }));
+        assert_eq!(surface, [0.85, 0.28, 0.0, 0.0]);
+        assert_eq!(emissive, [0.0; 4]);
+
+        let (surface, emissive) = material_override_columns(Some(MaterialOverride {
+            metallic: None,
+            roughness: None,
+            emissive: Some([3.4, 1.7, 0.5]),
+        }));
+        assert_eq!(surface, [-1.0, -1.0, 1.0, 0.0]);
+        assert_eq!(emissive, [3.4, 1.7, 0.5, 0.0]);
+
+        let (surface, emissive) = material_override_columns(Some(MaterialOverride {
+            metallic: Some(f32::NAN),
+            roughness: Some(0.4),
+            emissive: Some([f32::INFINITY, 0.0, 0.0]),
+        }));
+        assert_eq!(surface, [-1.0, 0.4, 0.0, 0.0]);
+        assert_eq!(emissive, [0.0; 4]);
     }
 
     #[test]

@@ -321,10 +321,12 @@ impl World {
         self.phase.is_playing()
     }
 
-    /// Advance per-entity spin animations and lifetimes. Returns immediately when paused or not playing.
-    pub fn update(&mut self, dt: f32) {
+    /// Advance per-entity spin animations and lifetimes. Returns the ids of
+    /// entities that expired and were removed this call. Does nothing when
+    /// paused or not playing.
+    pub fn update(&mut self, dt: f32) -> Vec<EntityId> {
         if !self.is_playing() {
-            return;
+            return Vec::new();
         }
         let dt = dt.max(0.0);
         for entity in &mut self.entities {
@@ -335,8 +337,15 @@ impl World {
                 *lifetime -= dt;
             }
         }
-        self.entities
-            .retain(|entity| entity.lifetime.map_or(true, |lifetime| lifetime > 0.0));
+        let mut expired = Vec::new();
+        self.entities.retain(|entity| {
+            let keep = entity.lifetime.map_or(true, |lifetime| lifetime > 0.0);
+            if !keep {
+                expired.push(entity.id);
+            }
+            keep
+        });
+        expired
     }
 
     #[allow(dead_code)] // Public serialization helper reserved for games and tests.
@@ -408,6 +417,7 @@ impl World {
             entity.angular_velocity = entity_data.angular_velocity;
             entity.restitution = entity_data.restitution;
             entity.lifetime = entity_data.lifetime;
+            entity.material_override = entity_data.material_override;
             entity.id = world.allocate_entity_id();
             world.entities.push(entity);
         }
@@ -648,6 +658,7 @@ mod tests {
         assert_eq!(data.entities[0].tag, "");
         assert_eq!(data.entities[0].effective_mesh_key(), "builtin:sphere");
         assert_eq!(data.entities[0].collider, None);
+        assert_eq!(data.entities[0].material_override, None);
         assert_eq!(data.entities[0].velocity, Vec3::ZERO);
         assert_eq!(data.entities[0].restitution, 0.0);
         assert_eq!(data.entities[0].lifetime, None);
@@ -723,6 +734,76 @@ mod tests {
         assert_eq!(fresh.entities()[0].mesh_id, 7);
         assert_eq!(fresh.entities()[0].tag, "collectible");
         assert_eq!(fresh.entities()[0].id, EntityId(1));
+    }
+
+    #[test]
+    fn material_override_roundtrips_and_old_json_defaults_to_none() {
+        use crate::scene::entity::MaterialOverride;
+        let override_ = MaterialOverride {
+            metallic: Some(0.85),
+            roughness: None,
+            emissive: Some([3.4, 1.7, 0.5]),
+        };
+        let mut world = World::new();
+        world.spawn_entity(
+            Entity::new(Transform::default(), 0).with_material_override(override_),
+        );
+        let json = world.to_scene_data().to_json().unwrap();
+        assert!(json.contains("material_override"));
+        let parsed = SceneData::from_json(&json).unwrap();
+        assert_eq!(parsed.entities[0].material_override, Some(override_));
+        let loaded = World::from_scene_data(parsed);
+        assert_eq!(loaded.entities()[0].material_override, Some(override_));
+
+        // Entity::new defaults to None and old scene JSON without the field
+        // loads with None.
+        let fresh = Entity::new(Transform::default(), 0);
+        assert_eq!(fresh.material_override, None);
+        let old = r#"{
+            "environment": {
+                "clear_color": [0.06, 0.08, 0.14, 1.0],
+                "ambient_color": [0.22, 0.26, 0.34],
+                "ambient_ground_factor": 0.35,
+                "sun_direction": [0.45, 0.8, 0.35],
+                "sun_color": [1.0, 0.95, 0.85],
+                "sun_intensity": 1.1,
+                "fog_enabled": false,
+                "fog_color": [0.06, 0.08, 0.14],
+                "fog_start": 14.0,
+                "fog_end": 46.0,
+                "gravity": 9.8
+            },
+            "point_lights": [],
+            "phase": "playing",
+            "entities": [
+                {
+                    "name": "old",
+                    "transform": {
+                        "position": [0.0, 0.5, 0.0],
+                        "rotation": [0.0, 0.0, 0.0],
+                        "scale": [1.0, 1.0, 1.0]
+                    },
+                    "mesh_key": "builtin:cube"
+                }
+            ]
+        }"#;
+        let data = SceneData::from_json(old).unwrap();
+        assert_eq!(data.entities[0].material_override, None);
+        let loaded = World::from_scene_data(data);
+        assert_eq!(loaded.entities()[0].material_override, None);
+    }
+
+    #[test]
+    fn update_reports_expired_entity_ids() {
+        let mut world = World::new();
+        let short = world.spawn_entity(
+            Entity::new(Transform::default(), 0).with_lifetime(Some(0.2)),
+        );
+        let short_id = world.entities()[short].id;
+        assert!(world.update(0.1).is_empty());
+        assert_eq!(world.update(0.2), vec![short_id]);
+        assert!(world.entity_by_id(short_id).is_none());
+        assert!(world.update(1.0).is_empty());
     }
 
     #[test]

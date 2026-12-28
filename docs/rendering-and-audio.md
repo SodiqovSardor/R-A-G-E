@@ -149,6 +149,9 @@ pub fn bar(&mut self, x: f32, y: f32, w: f32, h: f32, fill_ratio: f32, bg_color:
 pub fn crosshair(&mut self, screen_w: f32, screen_h: f32, size: f32, gap: f32, thickness: f32, color: [f32; 4])
 pub fn text(&mut self, x: f32, y: f32, scale: f32, color: [f32; 4], text: &str)
 pub fn text_shadow(&mut self, x: f32, y: f32, scale: f32, color: [f32; 4], text: &str)
+pub fn panel(&mut self, x: f32, y: f32, w: f32, h: f32, fill_color: [f32; 4], outline_color: [f32; 4])
+pub fn text_centered(&mut self, screen_w: f32, y: f32, scale: f32, color: [f32; 4], text: &str)
+pub fn text_shadow_centered(&mut self, screen_w: f32, y: f32, scale: f32, color: [f32; 4], text: &str)
 pub fn measure_text(&self, scale: f32, text: &str) -> (f32, f32)
 ```
 
@@ -156,8 +159,10 @@ Coordinates are screen pixels, top-left origin, Y down. Unknown chars render as
 `?`; `\n` starts a new line. Text draws one quad per non-space glyph; spaces
 advance the cursor. Quads past 4096 are dropped and set `overflowed()`.
 `text_shadow` draws a black 0.7-alpha copy offset by `max(scale, 1.0)` then the
-colored text. The HUD is drawn in the swapchain pass after tone mapping/FXAA
-and after `DebugDraw`, so it stays sharp and untonemapped.
+colored text. `panel` draws a translucent fill rect plus a crisp 1 px outline
+(5 quads). `text_centered` / `text_shadow_centered` center text horizontally in
+`screen_w` using `measure_text`. The HUD is drawn in the swapchain pass after
+tone mapping/FXAA and after `DebugDraw`, so it stays sharp and untonemapped.
 
 ## DebugDraw (`src/renderer/debug_draw.rs`)
 
@@ -209,6 +214,7 @@ pub fn set_sfx_volume(&mut self, volume: f32)
 pub fn is_muted(&self) -> bool
 pub fn toggle_mute(&mut self) -> bool
 pub fn preload_sfx(&mut self, relative_path: &str) -> bool
+pub fn preload_sfx_optional(&mut self, relative_path: &str) -> bool
 pub fn spatial_params(source_pos: Vec3, listener_pos: Vec3, listener_right: Vec3, ref_distance: f32, max_distance: f32) -> (f32, f32)
 pub fn play_sfx(&mut self, path: impl AsRef<Path>, volume: f32) -> bool
 pub fn play_sfx_at(
@@ -227,6 +233,13 @@ pub fn stop_music(&mut self)
 - `preload_sfx` caches raw bytes by resolved asset path; `play_sfx*` use the
   cache and otherwise read and cache on demand. Relative paths resolve through
   `core::asset_path`.
+- `preload_sfx_optional` checks `core::asset_exists` first and returns `false`
+  silently for a missing optional file (no warning, no cache entry); existing
+  files are cached like `preload_sfx`.
+- Per-entity PBR overrides (`Entity::material_override`) ride on `InstanceData`
+  (`surface_override` / `emissive_override`); un-overridden entities use the
+  mesh material with zero extra draw calls. `renderer::MAX_POINT_LIGHTS = 8` is
+  the point-light cap per frame.
 - `spatial_params` returns `(gain, pan)`: gain is `0..=1` with inverse-distance
   rolloff clamped at 1, smooth far fade to zero at `max_distance`, and
   `(1.0, 0.0)` at zero distance; pan is `-1..=1` (`-1` left, `+1` right) from

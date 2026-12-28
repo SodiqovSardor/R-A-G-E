@@ -104,7 +104,14 @@ uses static; all others use dynamic. `MAX_BODIES = 4096`.
   `set_gravity`. Returns new `CollisionEvent`s (not persisted contacts). Trigger
   entities are normalized to `event.a`. Writes entity position, quaternion
   orientation (`set_orientation`), Euler rotation mirror, linear velocity and
-  angular velocity back into the world.
+  angular velocity back into the world. Each event carries the first Jolt
+  manifold point midpoint as `contact_point` (world metres, `None` when no
+  point) and `impact_speed` (relative closing speed along the normal from Jolt
+  body velocities before the step, m/s, `>= 0`; 0 for trigger contacts).
+- `physics::despawn_entity(&mut World, &mut PhysicsWorld, EntityId) -> bool`
+  (free function in `src/physics/mod.rs`) calls `World::despawn` and
+  `physics.unregister_entity` together, so no stale Jolt body remains for
+  raycasts or impulses in the same frame.
 - Warnings: failed gravity updates and rejected steps are throttled to once per
   `REPORT_WARN_INTERVAL_SECS = 2.0` seconds. Non-complete `StepReport`s log a
   throttled warning naming `manifold_cache_full`, `body_pair_cache_full` and
@@ -151,8 +158,9 @@ uses static; all others use dynamic. `MAX_BODIES = 4096`.
   `entity_world_shape(&Entity) -> Option<WorldColliderShape>`,
   `collider_world_aabb`, `collider_world_sphere`. Capsules are conservatively
   approximated as boxes here; Jolt uses true capsules.
-- `CollisionEvent { a, b, is_trigger, normal, penetration }`,
-  `RayHit { entity_id, distance, point, normal }`.
+- `CollisionEvent { a, b, is_trigger, normal, penetration, contact_point,
+  impact_speed }` (`penetration` metres, `contact_point` world metres,
+  `impact_speed` m/s), `RayHit { entity_id, distance, point, normal }`.
 - `raycast_world(world, ray, max_distance, ignore) -> Option<RayHit>` pure-math
   raycast against entity colliders.
 - `resolve_sphere_against_statics(world, center, radius) -> (Vec3, bool)` pushes

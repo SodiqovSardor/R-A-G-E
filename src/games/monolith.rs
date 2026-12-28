@@ -7,13 +7,13 @@ use glam::Vec3;
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 
-use crate::core::window::{TitleUpdater, set_cursor_captured};
+use crate::core::window::TitleUpdater;
 use crate::core::{EngineContext, Game};
 use crate::physics::{self, ConstraintHandle, PhysicsWorld};
+use crate::renderer::camera::CameraOffset;
 use crate::renderer::config::RenderPreset;
-use crate::renderer::hud::Hud;
-use crate::renderer::{CUBE_MESH, PLANE_MESH, SPHERE_MESH};
-use crate::scene::entity::{Collider, ColliderShape, Entity, EntityId};
+use crate::renderer::{CUBE_MESH, MAX_POINT_LIGHTS, PLANE_MESH, SPHERE_MESH};
+use crate::scene::entity::{Collider, ColliderShape, Entity, EntityId, MaterialOverride};
 use crate::scene::transform::Transform;
 use crate::scene::world::{GamePhase, PointLight, World};
 
@@ -69,6 +69,14 @@ const HUD_ACCENT: [f32; 4] = [1.0, 0.78, 0.34, 1.0];
 const HUD_CORE: [f32; 4] = [3.0, 1.55, 0.42, 1.0];
 const HUD_MUTE: [f32; 4] = [1.0, 0.48, 0.48, 1.0];
 const HUD_OK: [f32; 4] = [0.55, 0.95, 0.68, 1.0];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EscapeAction {
+    Pause,
+    Resume,
+    Consume,
+    Exit,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -214,18 +222,45 @@ fn spawn_box(
     size: Vec3,
     tint: [f32; 4],
     collider: Collider,
+    material: Option<MaterialOverride>,
 ) -> EntityId {
-    let index = world.spawn_entity(
-        Entity::new(
-            Transform::from_translation_rotation_scale(center, Vec3::ZERO, size),
-            CUBE_MESH,
-        )
-        .with_name(name)
-        .with_tag(tag)
-        .with_tint(tint)
-        .with_collider(collider),
-    );
+    let mut entity = Entity::new(
+        Transform::from_translation_rotation_scale(center, Vec3::ZERO, size),
+        CUBE_MESH,
+    )
+    .with_name(name)
+    .with_tag(tag)
+    .with_tint(tint)
+    .with_collider(collider);
+    if let Some(material_override) = material {
+        entity = entity.with_material_override(material_override);
+    }
+    let index = world.spawn_entity(entity);
     world.entities()[index].id
+}
+
+fn steel_material() -> MaterialOverride {
+    MaterialOverride {
+        metallic: Some(0.85),
+        roughness: Some(0.28),
+        emissive: None,
+    }
+}
+
+fn bright_material() -> MaterialOverride {
+    MaterialOverride {
+        metallic: Some(0.65),
+        roughness: Some(0.2),
+        emissive: None,
+    }
+}
+
+fn core_material() -> MaterialOverride {
+    MaterialOverride {
+        metallic: Some(0.1),
+        roughness: Some(0.35),
+        emissive: Some([3.4, 1.7, 0.5]),
+    }
 }
 
 fn spawn_core(world: &mut World, index: usize, position: Vec3) -> EntityId {
@@ -235,8 +270,9 @@ fn spawn_core(world: &mut World, index: usize, position: Vec3) -> EntityId {
         "core",
         position,
         Vec3::splat(CORE_SIZE),
-        HUD_CORE,
+        [1.0, 0.86, 0.62, 1.0],
         box_collider(false, 0.8, 0.55, 0.25, 0.15, false),
+        Some(core_material()),
     )
 }
 
@@ -314,6 +350,7 @@ fn build_stage(stage: usize) -> World {
         Vec3::new(6.0, PEDESTAL_TOP, 6.0),
         [0.085, 0.09, 0.105, 1.0],
         static_box(),
+        None,
     );
 
     for light in base_lights() {
@@ -341,6 +378,7 @@ fn build_arch(world: &mut World) {
         Vec3::new(0.6, 2.6, 0.6),
         steel,
         column,
+        Some(steel_material()),
     );
     spawn_box(
         world,
@@ -350,6 +388,7 @@ fn build_arch(world: &mut World) {
         Vec3::new(0.6, 2.6, 0.6),
         steel,
         column,
+        Some(steel_material()),
     );
     spawn_box(
         world,
@@ -359,6 +398,7 @@ fn build_arch(world: &mut World) {
         Vec3::new(3.8, 0.44, 0.7),
         bright,
         box_collider(false, 7.0, 0.72, 0.02, 0.08, false),
+        Some(bright_material()),
     );
     spawn_core(world, 0, Vec3::new(0.0, CORE_REST_Y, 0.0));
     world.add_point_light(core_light(Vec3::new(0.0, CORE_REST_Y, 0.0)));
@@ -377,6 +417,7 @@ fn build_gate(world: &mut World) {
         Vec3::new(0.55, 2.6, 0.7),
         steel,
         post,
+        Some(steel_material()),
     );
     spawn_box(
         world,
@@ -386,6 +427,7 @@ fn build_gate(world: &mut World) {
         Vec3::new(0.55, 2.6, 0.7),
         steel,
         post,
+        Some(steel_material()),
     );
     spawn_box(
         world,
@@ -395,6 +437,7 @@ fn build_gate(world: &mut World) {
         Vec3::new(4.2, 0.5, 0.8),
         bright,
         box_collider(false, 10.0, 0.75, 0.02, 0.08, false),
+        Some(bright_material()),
     );
     spawn_box(
         world,
@@ -404,6 +447,7 @@ fn build_gate(world: &mut World) {
         Vec3::new(0.28, 2.0, 1.3),
         [0.74, 0.78, 0.86, 1.0],
         box_collider(false, 3.0, 0.6, 0.05, 0.25, false),
+        Some(steel_material()),
     );
     for (index, x) in [-0.95_f32, 0.95].into_iter().enumerate() {
         let position = Vec3::new(x, CORE_REST_Y, 0.0);
@@ -428,6 +472,7 @@ fn build_citadel(world: &mut World) {
             Vec3::new(0.6, 1.4, 0.6),
             steel,
             box_collider(false, 6.0, 0.8, 0.02, 0.08, false),
+            Some(steel_material()),
         );
     }
     for (name, z) in [("cit_beam_front", 1.7_f32), ("cit_beam_back", -1.7)] {
@@ -439,6 +484,7 @@ fn build_citadel(world: &mut World) {
             Vec3::new(4.2, 0.4, 0.7),
             bright,
             box_collider(false, 6.0, 0.78, 0.02, 0.08, false),
+            Some(bright_material()),
         );
     }
     spawn_box(
@@ -449,6 +495,7 @@ fn build_citadel(world: &mut World) {
         Vec3::new(0.7, 0.4, 4.2),
         bright,
         box_collider(false, 5.0, 0.78, 0.02, 0.08, false),
+        Some(bright_material()),
     );
     for (name, z) in [("cit_upper_front", 1.3_f32), ("cit_upper_back", -1.3)] {
         spawn_box(
@@ -459,6 +506,7 @@ fn build_citadel(world: &mut World) {
             Vec3::new(0.5, 1.2, 0.5),
             steel,
             box_collider(false, 3.0, 0.8, 0.02, 0.08, false),
+            Some(steel_material()),
         );
     }
     spawn_box(
@@ -469,6 +517,7 @@ fn build_citadel(world: &mut World) {
         Vec3::new(0.7, 0.4, 3.4),
         bright,
         box_collider(false, 4.0, 0.78, 0.02, 0.08, false),
+        Some(bright_material()),
     );
     for (index, x) in [0.0_f32, -1.6, 1.6].into_iter().enumerate() {
         let position = Vec3::new(x, CORE_REST_Y, 0.0);
@@ -552,6 +601,7 @@ impl MonolithGame {
                 .filter(|entity| entity.tag == "core")
                 .map(|entity| core_light(entity.transform.position)),
         );
+        lights.truncate(MAX_POINT_LIGHTS);
         self.world.point_lights = lights;
     }
 
@@ -596,15 +646,11 @@ impl MonolithGame {
     }
 
     fn capture_cursor(&mut self, ctx: &mut EngineContext) {
-        let captured = set_cursor_captured(&ctx.window, true);
-        self.captured = captured;
-        ctx.input.set_cursor_captured(captured);
+        self.captured = ctx.set_cursor_captured(true);
     }
 
     fn release_cursor(&mut self, ctx: &mut EngineContext) {
-        self.captured = false;
-        ctx.input.set_cursor_captured(false);
-        let _ = set_cursor_captured(&ctx.window, false);
+        self.captured = ctx.set_cursor_captured(false);
     }
 
     fn reset_playing_camera(&self, ctx: &mut EngineContext) {
@@ -612,10 +658,12 @@ impl MonolithGame {
         camera.eye = self.player_center + Vec3::Y * PLAYER_EYE_OFFSET;
         camera.yaw = 0.0;
         camera.pitch = 0.04;
+        camera.roll = 0.0;
         camera.fov_y_radians = BASE_FOV;
+        camera.offset = CameraOffset::default();
     }
 
-    fn step_player(&mut self, ctx: &EngineContext, dt: f32) {
+    fn step_player(&mut self, ctx: &mut EngineContext, dt: f32) {
         let yaw = ctx.renderer.camera().yaw;
         let forward = Vec3::new(-yaw.sin(), 0.0, -yaw.cos());
         let right = Vec3::new(yaw.cos(), 0.0, -yaw.sin());
@@ -626,7 +674,9 @@ impl MonolithGame {
         }
         self.player_velocity.x = wish.x;
         self.player_velocity.z = wish.z;
-        if self.grounded && ctx.input.key_pressed(KeyCode::Space) {
+        // Consume the jump edge so later fixed substeps and update never see it.
+        let jump_pressed = ctx.input.consume_key_pressed(KeyCode::Space);
+        if self.grounded && jump_pressed {
             self.player_velocity.y = JUMP_SPEED;
             self.grounded = false;
         }
@@ -774,10 +824,9 @@ impl MonolithGame {
             .world
             .entity_by_id(id)
             .is_some_and(|entity| entity.tag == "core");
-        if !is_core || !self.world.despawn(id) {
+        if !is_core || !physics::despawn_entity(&mut self.world, &mut self.physics, id) {
             return false;
         }
-        self.physics.unregister_entity(id);
         self.rebuild_lights();
         self.combo_count = if self.combo_timer > 0.0 {
             (self.combo_count + 1).min(COMBO_MAX)
@@ -867,19 +916,17 @@ impl MonolithGame {
         }
     }
 
-    /// Small camera pitch + FOV recoil that decays smoothly while playing.
+    /// Small additive camera pitch + FOV recoil that decays smoothly while
+    /// playing. Writes only `camera.offset`, so base camera angles stay clean.
     fn apply_recoil(&mut self, ctx: &mut EngineContext, dt: f32) {
         if self.phase != Mode::Playing {
-            if self.kick_pitch != 0.0 || self.kick_fov != 0.0 {
-                let camera = ctx.renderer.camera_mut();
-                camera.pitch -= self.kick_pitch;
-                camera.fov_y_radians = BASE_FOV;
-                self.kick_pitch = 0.0;
-                self.kick_fov = 0.0;
-            }
+            self.kick_pitch = 0.0;
+            self.kick_fov = 0.0;
+            let camera = ctx.renderer.camera_mut();
+            camera.offset.pitch = 0.0;
+            camera.offset.fov = 0.0;
             return;
         }
-        let old_pitch = self.kick_pitch;
         let decay = (-16.0 * dt.max(0.0)).exp();
         self.kick_pitch *= decay;
         self.kick_fov *= decay;
@@ -890,25 +937,48 @@ impl MonolithGame {
             self.kick_fov = 0.0;
         }
         let camera = ctx.renderer.camera_mut();
-        camera.pitch += self.kick_pitch - old_pitch;
-        camera.fov_y_radians = (BASE_FOV + self.kick_fov).clamp(0.6, 1.6);
+        camera.offset.pitch = self.kick_pitch;
+        camera.offset.fov = self.kick_fov;
+    }
+
+    fn escape_action(&self) -> EscapeAction {
+        match self.phase {
+            Mode::Playing => EscapeAction::Pause,
+            Mode::Paused => EscapeAction::Resume,
+            Mode::StageClear => EscapeAction::Consume,
+            Mode::Menu | Mode::Victory | Mode::GameOver => EscapeAction::Exit,
+        }
     }
 }
 
 impl Game for MonolithGame {
     fn init(&mut self, ctx: &mut EngineContext) {
         ctx.renderer.apply_render_preset(RenderPreset::Balanced);
-        self.has_fire_sfx = ctx.audio.preload_sfx(FIRE_SFX);
-        self.has_pulse_sfx = ctx.audio.preload_sfx(PULSE_SFX);
-        self.has_impact_sfx = ctx.audio.preload_sfx(IMPACT_SFX);
-        self.has_shatter_sfx = ctx.audio.preload_sfx(SHATTER_SFX);
-        self.has_clear_sfx = ctx.audio.preload_sfx(CLEAR_SFX);
+        self.has_fire_sfx = ctx.audio.preload_sfx_optional(FIRE_SFX);
+        self.has_pulse_sfx = ctx.audio.preload_sfx_optional(PULSE_SFX);
+        self.has_impact_sfx = ctx.audio.preload_sfx_optional(IMPACT_SFX);
+        self.has_shatter_sfx = ctx.audio.preload_sfx_optional(SHATTER_SFX);
+        self.has_clear_sfx = ctx.audio.preload_sfx_optional(CLEAR_SFX);
         self.menu_time = 0.0;
         self.reset_run(Mode::Menu);
     }
 
-    fn handles_escape(&self) -> bool {
-        true
+    /// Pause/resume while playing; let Escape exit on menus and end screens.
+    fn on_escape(&mut self, ctx: &mut EngineContext) -> bool {
+        match self.escape_action() {
+            EscapeAction::Pause => {
+                self.pause_run();
+                self.release_cursor(ctx);
+                true
+            }
+            EscapeAction::Resume => {
+                self.resume_run();
+                self.capture_cursor(ctx);
+                true
+            }
+            EscapeAction::Consume => true,
+            EscapeAction::Exit => false,
+        }
     }
 
     fn on_focus_lost(&mut self, ctx: &mut EngineContext) {
@@ -937,17 +1007,14 @@ impl Game for MonolithGame {
                 if event.is_trigger {
                     continue;
                 }
-                for id in [event.a, event.b] {
-                    if let Some(entity) = self.world.entity_by_id(id) {
-                        if entity.tag == "orb" {
-                            continue;
-                        }
-                        let speed = entity.velocity.length();
-                        if speed > loudest {
-                            loudest = speed;
-                            source = Some(entity.transform.position);
-                        }
-                    }
+                if event.impact_speed > loudest {
+                    loudest = event.impact_speed;
+                    source = event.contact_point.or_else(|| {
+                        self.world
+                            .entity_by_id(event.b)
+                            .or_else(|| self.world.entity_by_id(event.a))
+                            .map(|entity| entity.transform.position)
+                    });
                 }
             }
             if loudest > 1.4 {
@@ -996,19 +1063,6 @@ impl Game for MonolithGame {
         if ctx.input.key_pressed(KeyCode::F3) {
             self.debug_draw = !self.debug_draw;
         }
-        if ctx.input.key_pressed(KeyCode::Escape) {
-            match self.phase {
-                Mode::Playing => {
-                    self.pause_run();
-                    self.release_cursor(ctx);
-                }
-                Mode::Paused => {
-                    self.resume_run();
-                    self.capture_cursor(ctx);
-                }
-                _ => {}
-            }
-        }
         if ctx.input.key_pressed(KeyCode::KeyR) {
             match self.phase {
                 Mode::Menu => {}
@@ -1027,7 +1081,6 @@ impl Game for MonolithGame {
 
         let enter = ctx.input.key_pressed(KeyCode::Enter)
             || ctx.input.key_pressed(KeyCode::NumpadEnter);
-        let space = ctx.input.key_pressed(KeyCode::Space);
 
         match self.phase {
             Mode::Menu => {
@@ -1079,6 +1132,7 @@ impl Game for MonolithGame {
                 self.world.update(dt);
             }
             Mode::StageClear => {
+                let space = ctx.input.consume_key_pressed(KeyCode::Space);
                 if enter || space {
                     self.advance_stage();
                     if self.phase == Mode::Playing {
@@ -1138,29 +1192,19 @@ impl Game for MonolithGame {
                     let h = 208.0;
                     let x = (sw - w) * 0.5;
                     let y = ((sh - h) * 0.5 - 8.0).max(16.0);
-                    hud.rect(x, y, w, h, [0.012, 0.016, 0.028, 0.86]);
-                    hud.rect_outline(x, y, w, h, 2.0, [0.95, 0.97, 1.0, 0.35]);
+                    hud.panel(x, y, w, h, [0.012, 0.016, 0.028, 0.86], [0.95, 0.97, 1.0, 0.35]);
                     hud.rect(x + w * 0.5 - 26.0, y, 52.0, 3.0, HUD_ACCENT);
-                    centered_text(hud, sw, y + 28.0, 5.0, HUD_ACCENT, TITLE);
-                    centered_text(
-                        hud,
-                        sw,
-                        y + 84.0,
-                        1.0,
-                        HUD_LINE,
-                        "3 STAGES  |  KNOCK CORES FREE",
-                    );
-                    centered_text(hud, sw, y + 112.0, 2.0, [0.96, 0.98, 1.0, 1.0], "ENTER TO START");
-                    centered_text(
-                        hud,
+                    hud.text_centered(sw, y + 28.0, 5.0, HUD_ACCENT, TITLE);
+                    hud.text_centered(sw, y + 84.0, 1.0, HUD_LINE, "3 STAGES  |  KNOCK CORES FREE");
+                    hud.text_centered(sw, y + 112.0, 2.0, [0.96, 0.98, 1.0, 1.0], "ENTER TO START");
+                    hud.text_centered(
                         sw,
                         y + 150.0,
                         1.0,
                         HUD_DIM,
                         "WASD MOVE  SPACE JUMP  LMB ORB  E PULSE",
                     );
-                    centered_text(
-                        hud,
+                    hud.text_centered(
                         sw,
                         y + 168.0,
                         1.0,
@@ -1168,7 +1212,7 @@ impl Game for MonolithGame {
                         "ESC PAUSE  R RESET  V MUTE  F2 PRESET  F3 DEBUG",
                     );
                     if muted {
-                        centered_text(hud, sw, sh - 28.0, 1.0, HUD_MUTE, "AUDIO MUTED");
+                        hud.text_centered(sw, sh - 28.0, 1.0, HUD_MUTE, "AUDIO MUTED");
                     }
                 }
                 Mode::Playing => {
@@ -1176,8 +1220,7 @@ impl Game for MonolithGame {
 
                     let lw = 224.0;
                     let lh = 72.0;
-                    hud.rect(16.0, 16.0, lw, lh, HUD_BG);
-                    hud.rect_outline(16.0, 16.0, lw, lh, 1.0, HUD_EDGE);
+                    hud.panel(16.0, 16.0, lw, lh, HUD_BG, HUD_EDGE);
                     hud.rect(16.0, 16.0, 3.0, lh, HUD_ACCENT);
                     hud.text(28.0, 24.0, 1.0, HUD_DIM, &stage_label);
                     hud.text(28.0, 36.0, 2.0, HUD_ACCENT, stage_name);
@@ -1206,8 +1249,7 @@ impl Game for MonolithGame {
                     let rw = 204.0;
                     let rh = 72.0;
                     let rx = sw - rw - 16.0;
-                    hud.rect(rx, 16.0, rw, rh, HUD_BG);
-                    hud.rect_outline(rx, 16.0, rw, rh, 1.0, HUD_EDGE);
+                    hud.panel(rx, 16.0, rw, rh, HUD_BG, HUD_EDGE);
                     hud.rect(rx + rw - 3.0, 16.0, 3.0, rh, HUD_ACCENT);
                     hud.text(rx + 12.0, 24.0, 2.0, HUD_ACCENT, &score_text);
                     let shots_color = if shots == 0 { HUD_MUTE } else { HUD_LINE };
@@ -1256,8 +1298,7 @@ impl Game for MonolithGame {
                     }
 
                     hud.rect(8.0, sh - 28.0, sw - 16.0, 20.0, [0.01, 0.015, 0.03, 0.55]);
-                    centered_text(
-                        hud,
+                    hud.text_centered(
                         sw,
                         sh - 24.0,
                         1.0,
@@ -1271,15 +1312,14 @@ impl Game for MonolithGame {
                     let h = 176.0;
                     let x = (sw - w) * 0.5;
                     let y = (sh - h) * 0.5;
-                    hud.rect(x, y, w, h, [0.012, 0.016, 0.028, 0.9]);
-                    hud.rect_outline(x, y, w, h, 2.0, HUD_ACCENT);
-                    centered_text(hud, sw, y + 20.0, 3.0, HUD_ACCENT, "PAUSED");
-                    centered_text(hud, sw, y + 68.0, 1.0, HUD_LINE, &format!("{stage_label}  |  {stage_name}"));
-                    centered_text(hud, sw, y + 92.0, 2.0, [0.96, 0.98, 1.0, 1.0], "ESC TO RESUME");
-                    centered_text(hud, sw, y + 126.0, 1.0, HUD_DIM, "R TO RESTART STAGE");
-                    centered_text(hud, sw, y + 144.0, 1.0, HUD_DIM, "V MUTE  F2 PRESET  F3 DEBUG");
+                    hud.panel(x, y, w, h, [0.012, 0.016, 0.028, 0.9], HUD_ACCENT);
+                    hud.text_centered(sw, y + 20.0, 3.0, HUD_ACCENT, "PAUSED");
+                    hud.text_centered(sw, y + 68.0, 1.0, HUD_LINE, &format!("{stage_label}  |  {stage_name}"));
+                    hud.text_centered(sw, y + 92.0, 2.0, [0.96, 0.98, 1.0, 1.0], "ESC TO RESUME");
+                    hud.text_centered(sw, y + 126.0, 1.0, HUD_DIM, "R TO RESTART STAGE");
+                    hud.text_centered(sw, y + 144.0, 1.0, HUD_DIM, "V MUTE  F2 PRESET  F3 DEBUG");
                     if muted {
-                        centered_text(hud, sw, y + 162.0, 1.0, HUD_MUTE, "AUDIO MUTED");
+                        hud.text_centered(sw, y + 162.0, 1.0, HUD_MUTE, "AUDIO MUTED");
                     }
                 }
                 Mode::StageClear => {
@@ -1288,42 +1328,31 @@ impl Game for MonolithGame {
                     let h = 200.0;
                     let x = (sw - w) * 0.5;
                     let y = (sh - h) * 0.5;
-                    hud.rect(x, y, w, h, [0.012, 0.016, 0.028, 0.9]);
-                    hud.rect_outline(x, y, w, h, 2.0, HUD_OK);
-                    centered_text(hud, sw, y + 20.0, 3.0, HUD_OK, "STAGE CLEAR");
-                    centered_text(
-                        hud,
+                    hud.panel(x, y, w, h, [0.012, 0.016, 0.028, 0.9], HUD_OK);
+                    hud.text_centered(sw, y + 20.0, 3.0, HUD_OK, "STAGE CLEAR");
+                    hud.text_centered(
                         sw,
                         y + 62.0,
                         1.0,
                         HUD_LINE,
                         &format!("{:02}  {stage_name}", stage + 1),
                     );
-                    centered_text(
-                        hud,
-                        sw,
-                        y + 84.0,
-                        2.0,
-                        HUD_ACCENT,
-                        &format!("SCORE {score:06}"),
-                    );
-                    centered_text(
-                        hud,
+                    hud.text_centered(sw, y + 84.0, 2.0, HUD_ACCENT, &format!("SCORE {score:06}"));
+                    hud.text_centered(
                         sw,
                         y + 114.0,
                         1.0,
                         HUD_LINE,
                         &format!("SHOTS LEFT {shots}   STAGE TIME {stage_time:.1}s"),
                     );
-                    centered_text(
-                        hud,
+                    hud.text_centered(
                         sw,
                         y + 144.0,
                         2.0,
                         [0.96, 0.98, 1.0, 1.0],
                         "ENTER TO CONTINUE",
                     );
-                    centered_text(hud, sw, y + 172.0, 1.0, HUD_DIM, "R TO REPLAY STAGE");
+                    hud.text_centered(sw, y + 172.0, 1.0, HUD_DIM, "R TO REPLAY STAGE");
                 }
                 Mode::Victory | Mode::GameOver => {
                     hud.rect(0.0, 0.0, sw, sh, [0.0, 0.0, 0.01, 0.52]);
@@ -1336,42 +1365,25 @@ impl Game for MonolithGame {
                     } else {
                         (HUD_MUTE, "GAME OVER", "OUT OF ORBS")
                     };
-                    hud.rect(x, y, w, h, [0.012, 0.016, 0.028, 0.92]);
-                    hud.rect_outline(x, y, w, h, 2.0, accent);
-                    centered_text(hud, sw, y + 20.0, 3.0, accent, heading);
-                    centered_text(hud, sw, y + 62.0, 1.0, HUD_LINE, subtitle);
-                    centered_text(
-                        hud,
-                        sw,
-                        y + 86.0,
-                        2.0,
-                        HUD_ACCENT,
-                        &format!("SCORE {score:06}"),
-                    );
-                    centered_text(
-                        hud,
+                    hud.panel(x, y, w, h, [0.012, 0.016, 0.028, 0.92], accent);
+                    hud.text_centered(sw, y + 20.0, 3.0, accent, heading);
+                    hud.text_centered(sw, y + 62.0, 1.0, HUD_LINE, subtitle);
+                    hud.text_centered(sw, y + 86.0, 2.0, HUD_ACCENT, &format!("SCORE {score:06}"));
+                    hud.text_centered(
                         sw,
                         y + 116.0,
                         1.0,
                         HUD_LINE,
                         &format!("{stage_label}   SHOTS LEFT {shots}   TIME {stage_time:.1}s"),
                     );
-                    centered_text(
-                        hud,
+                    hud.text_centered(
                         sw,
                         y + 150.0,
                         2.0,
                         [0.96, 0.98, 1.0, 1.0],
                         "ENTER OR R TO RESTART",
                     );
-                    centered_text(
-                        hud,
-                        sw,
-                        y + 182.0,
-                        1.0,
-                        HUD_DIM,
-                        "F2 PRESET  F3 DEBUG  V MUTE",
-                    );
+                    hud.text_centered(sw, y + 182.0, 1.0, HUD_DIM, "F2 PRESET  F3 DEBUG  V MUTE");
                 }
             }
         }
@@ -1393,18 +1405,6 @@ impl Game for MonolithGame {
 
         ctx.renderer.draw_world(&self.world);
     }
-}
-
-fn centered_text(
-    hud: &mut Hud,
-    screen_w: f32,
-    y: f32,
-    scale: f32,
-    color: [f32; 4],
-    text: &str,
-) {
-    let (width, _) = hud.measure_text(scale, text);
-    hud.text((screen_w - width) * 0.5, y, scale, color, text);
 }
 
 #[cfg(test)]
@@ -1485,6 +1485,7 @@ mod tests {
                 Vec3::splat(0.36),
                 [1.0, 1.0, 1.0, 1.0],
                 box_collider(false, 1.0, 0.4, 0.4, 0.05, true),
+                None,
             );
             game.physics.sync_from_world(&game.world);
             let extra_light = PointLight {
@@ -1675,6 +1676,72 @@ mod tests {
         assert_eq!(game.phase, Mode::Paused);
         game.resume_run();
         assert_eq!(game.phase, Mode::Playing);
-        assert_eq!(game.handles_escape(), true);
+    }
+
+    #[test]
+    fn escape_action_pauses_in_play_and_exits_on_menus_and_end_screens() {
+        let mut game = MonolithGame::default();
+        assert_eq!(game.phase, Mode::Menu);
+        assert_eq!(game.escape_action(), EscapeAction::Exit);
+
+        game.start_run();
+        assert_eq!(game.phase, Mode::Playing);
+        assert_eq!(game.escape_action(), EscapeAction::Pause);
+
+        game.pause_run();
+        assert_eq!(game.phase, Mode::Paused);
+        assert_eq!(game.escape_action(), EscapeAction::Resume);
+
+        game.resume_run();
+        let core = first_core_id(&game.world);
+        assert!(game.shatter_core(core));
+        assert_eq!(game.phase, Mode::StageClear);
+        assert_eq!(game.escape_action(), EscapeAction::Consume);
+
+        game.advance_stage();
+        assert_eq!(game.stage, 1);
+        for _ in 0..STAGE_CORES[1] {
+            let id = first_core_id(&game.world);
+            assert!(game.shatter_core(id));
+        }
+        assert_eq!(game.phase, Mode::StageClear);
+        game.advance_stage();
+        assert_eq!(game.stage, 2);
+        for _ in 0..STAGE_CORES[2] {
+            let id = first_core_id(&game.world);
+            assert!(game.shatter_core(id));
+        }
+        assert_eq!(game.phase, Mode::Victory);
+        assert_eq!(game.escape_action(), EscapeAction::Exit);
+
+        let mut over = MonolithGame::default();
+        over.start_run();
+        over.shots_left = 0;
+        assert!(over.tick_out_of_ammo(OUT_OF_AMMO_GRACE));
+        assert_eq!(over.phase, Mode::GameOver);
+        assert_eq!(over.escape_action(), EscapeAction::Exit);
+    }
+
+    #[test]
+    fn stages_use_pbr_material_overrides_and_cap_lights() {
+        for stage in 0..STAGE_COUNT {
+            let mut game = MonolithGame::default();
+            game.reset_stage(stage, Mode::Playing);
+            let steel = game
+                .world
+                .entities()
+                .iter()
+                .find(|entity| entity.tag == "structure")
+                .and_then(|entity| entity.material_override)
+                .expect("structure has a material override");
+            assert!(steel.metallic.unwrap_or(0.0) > 0.5);
+            assert!(steel.roughness.unwrap_or(1.0) < 0.5);
+            for core in game.world.entities().iter().filter(|e| e.tag == "core") {
+                let material = core.material_override.expect("core material override");
+                let emissive = material.emissive.expect("core emissive override");
+                assert!(emissive[0] > 1.0 && emissive[1] > 0.5);
+            }
+            assert!(game.world.point_lights.len() <= MAX_POINT_LIGHTS);
+        }
     }
 }

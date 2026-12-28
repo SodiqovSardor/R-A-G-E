@@ -1,19 +1,43 @@
-use glam::{Mat4, Vec3, Vec4};
+use glam::{Mat4, Quat, Vec3, Vec4};
 use winit::keyboard::KeyCode;
 
 use crate::input::Input;
 use crate::physics::Ray;
 
+const PITCH_LIMIT: f32 = std::f32::consts::FRAC_PI_2 - 0.01;
+
+/// Additive camera offsets (recoil, shake, zoom) applied on top of the base
+/// camera fields in `view_projection`, `forward` and `center_ray`. Base fields
+/// stay untouched.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CameraOffset {
+    /// Additive pitch in radians (clamped with the base pitch).
+    pub pitch: f32,
+    /// Additive yaw in radians.
+    pub yaw: f32,
+    /// Additive roll in radians.
+    pub roll: f32,
+    /// Additive vertical field of view in radians.
+    pub fov: f32,
+    /// Additive world-space eye offset (shake).
+    pub position: Vec3,
+}
+
+#[derive(Clone, Copy)]
 pub struct Camera {
     pub eye: Vec3,
     pub yaw: f32,
     pub pitch: f32,
+    /// Base roll in radians around the forward axis.
+    pub roll: f32,
     pub fov_y_radians: f32,
     pub near: f32,
     pub far: f32,
     pub aspect: f32,
     pub move_speed: f32,
     pub mouse_sensitivity: f32,
+    /// Additive offsets applied without changing the base fields above.
+    pub offset: CameraOffset,
 }
 
 impl Default for Camera {
@@ -22,14 +46,20 @@ impl Default for Camera {
             eye: Vec3::new(0.0, 2.0, 5.0),
             yaw: 0.0,
             pitch: -0.2,
+            roll: 0.0,
             fov_y_radians: 60.0_f32.to_radians(),
             near: 0.1,
             far: 100.0,
             aspect: 16.0 / 9.0,
             move_speed: 4.0,
             mouse_sensitivity: 0.0025,
+            offset: CameraOffset::default(),
         }
     }
+}
+
+fn finite_or_zero(value: f32) -> f32 {
+    if value.is_finite() { value } else { 0.0 }
 }
 
 impl Camera {
@@ -39,20 +69,46 @@ impl Camera {
         }
     }
 
+    fn effective_pitch(&self) -> f32 {
+        (self.pitch + finite_or_zero(self.offset.pitch)).clamp(-PITCH_LIMIT, PITCH_LIMIT)
+    }
+
+    fn effective_yaw(&self) -> f32 {
+        self.yaw + finite_or_zero(self.offset.yaw)
+    }
+
+    fn effective_roll(&self) -> f32 {
+        self.roll + finite_or_zero(self.offset.roll)
+    }
+
+    fn effective_fov(&self) -> f32 {
+        (self.fov_y_radians + finite_or_zero(self.offset.fov)).max(1e-3)
+    }
+
+    fn effective_eye(&self) -> Vec3 {
+        let position = self.offset.position;
+        if position.is_finite() {
+            self.eye + position
+        } else {
+            self.eye
+        }
+    }
+
     pub fn forward(&self) -> Vec3 {
-        let cos_pitch = self.pitch.cos();
+        let yaw = self.effective_yaw();
+        let pitch = self.effective_pitch();
+        let cos_pitch = pitch.cos();
         Vec3::new(
-            -self.yaw.sin() * cos_pitch,
-            self.pitch.sin(),
-            -self.yaw.cos() * cos_pitch,
+            -yaw.sin() * cos_pitch,
+            pitch.sin(),
+            -yaw.cos() * cos_pitch,
         )
     }
 
     pub fn look(&mut self, dx: f32, dy: f32) {
         self.yaw -= dx * self.mouse_sensitivity;
         self.pitch -= dy * self.mouse_sensitivity;
-        let limit = std::f32::consts::FRAC_PI_2 - 0.01;
-        self.pitch = self.pitch.clamp(-limit, limit);
+        self.pitch = self.pitch.clamp(-PITCH_LIMIT, PITCH_LIMIT);
     }
 
     pub fn update(&mut self, input: &Input, dt: f32) {
@@ -85,13 +141,21 @@ impl Camera {
     }
 
     pub fn view_projection(&self) -> Mat4 {
-        perspective_rh_vk(self.fov_y_radians, self.aspect, self.near, self.far)
-            * look_at_rh(self.eye, self.eye + self.forward(), Vec3::Y)
+        let eye = self.effective_eye();
+        let forward = self.forward();
+        let roll = self.effective_roll();
+        let up = if roll.abs() > 1e-6 {
+            Quat::from_axis_angle(forward, roll) * Vec3::Y
+        } else {
+            Vec3::Y
+        };
+        perspective_rh_vk(self.effective_fov(), self.aspect, self.near, self.far)
+            * look_at_rh(eye, eye + forward, up)
     }
 
     /// Ray from the camera eye through the center of the screen.
     pub fn center_ray(&self) -> Ray {
-        Ray::new(self.eye, self.forward())
+        Ray::new(self.effective_eye(), self.forward())
     }
 
     /// Ray from the camera eye through a screen pixel.
@@ -116,7 +180,7 @@ impl Camera {
         if direction.length_squared() <= 1e-12 {
             return self.center_ray();
         }
-        Ray::new(self.eye, direction)
+        Ray::new(self.effective_eye(), direction)
     }
 
     /// Point the camera at a world-space target without moving the eye.
@@ -127,8 +191,7 @@ impl Camera {
             return;
         }
         let direction = direction / length_sq.sqrt();
-        let limit = std::f32::consts::FRAC_PI_2 - 0.01;
-        self.pitch = direction.y.clamp(-1.0, 1.0).asin().clamp(-limit, limit);
+        self.pitch = direction.y.clamp(-1.0, 1.0).asin().clamp(-PITCH_LIMIT, PITCH_LIMIT);
         self.yaw = (-direction.x).atan2(-direction.z);
     }
 
@@ -234,6 +297,50 @@ mod tests {
         let screen_center = camera.screen_point_to_ray(640.0, 360.0, 1280.0, 720.0);
         assert!((screen_center.origin - camera.eye).length() < 1e-5);
         assert!(screen_center.direction.dot(camera.forward()) > 0.9999);
+    }
+
+    #[test]
+    fn additive_offsets_and_roll_leave_base_camera_clean() {
+        let mut base = Camera::default();
+        base.eye = Vec3::new(1.0, 2.0, 3.0);
+        base.yaw = 0.4;
+        base.pitch = -0.1;
+        base.fov_y_radians = 1.1;
+        let base_vp = base.view_projection();
+        let base_forward = base.forward();
+
+        let mut offset = base;
+        offset.offset = CameraOffset {
+            pitch: 0.08,
+            yaw: -0.05,
+            roll: 0.12,
+            fov: 0.1,
+            position: Vec3::new(0.1, 0.2, -0.1),
+        };
+        // Base fields stay unchanged.
+        assert_eq!(offset.eye, base.eye);
+        assert_eq!(offset.yaw, base.yaw);
+        assert_eq!(offset.pitch, base.pitch);
+        assert_eq!(offset.roll, base.roll);
+        assert_eq!(offset.fov_y_radians, base.fov_y_radians);
+        // Offsets change the view/projection, forward and center ray.
+        assert_ne!(offset.view_projection(), base_vp);
+        assert!(offset.forward().dot(base_forward) < 0.9999);
+        let ray = offset.center_ray();
+        assert!((ray.origin - (base.eye + offset.offset.position)).length() < 1e-5);
+        assert!(ray.direction.dot(offset.forward()) > 0.9999);
+
+        // Base roll alone tilts the view without changing forward.
+        let mut rolled = base;
+        rolled.roll = 0.3;
+        assert_ne!(rolled.view_projection(), base_vp);
+        assert!(rolled.forward().dot(base_forward) > 0.9999);
+        assert_eq!(rolled.roll, 0.3);
+
+        // Clearing an offset restores the exact base matrix.
+        offset.offset = CameraOffset::default();
+        assert_eq!(offset.view_projection(), base_vp);
+        assert_eq!(offset.forward(), base_forward);
     }
 
     #[test]
