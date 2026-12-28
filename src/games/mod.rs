@@ -1,4 +1,5 @@
 pub mod demo;
+pub mod monolith;
 pub mod orb_rush;
 pub mod template;
 
@@ -8,6 +9,7 @@ pub enum GameChoice {
     OrbRush,
     Demo,
     Template,
+    Monolith,
 }
 
 fn choice_from_name(name: &str) -> GameChoice {
@@ -15,6 +17,7 @@ fn choice_from_name(name: &str) -> GameChoice {
         "demo" => GameChoice::Demo,
         "orb-rush" => GameChoice::OrbRush,
         "template" => GameChoice::Template,
+        "monolith" => GameChoice::Monolith,
         _ => GameChoice::OrbRush,
     }
 }
@@ -52,14 +55,17 @@ mod tests {
     }
 
     #[test]
-    fn game_choice_parses_demo_orb_rush_and_template() {
+    fn game_choice_parses_demo_orb_rush_template_and_monolith() {
         assert_eq!(game_choice(["--game", "demo"]), GameChoice::Demo);
         assert_eq!(game_choice(["--game", "orb-rush"]), GameChoice::OrbRush);
         assert_eq!(game_choice(["--game", "template"]), GameChoice::Template);
+        assert_eq!(game_choice(["--game", "monolith"]), GameChoice::Monolith);
         assert_eq!(game_choice(["--game=demo"]), GameChoice::Demo);
         assert_eq!(game_choice(["--game=orb-rush"]), GameChoice::OrbRush);
         assert_eq!(game_choice(["--game=template"]), GameChoice::Template);
+        assert_eq!(game_choice(["--game=monolith"]), GameChoice::Monolith);
         assert_eq!(game_choice(["--other", "--game", "demo"]), GameChoice::Demo);
+        assert_eq!(game_choice(["--other", "--game=monolith"]), GameChoice::Monolith);
         assert_eq!(game_choice(["--game", "unknown"]), GameChoice::OrbRush);
     }
 }

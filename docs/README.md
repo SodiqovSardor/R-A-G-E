@@ -10,6 +10,7 @@ signature, default and size here was read from the current `src/` tree.
 | [physics.md](physics.md) | `PhysicsWorld` (Jolt 5.7), colliders, queries, constraints, math helpers |
 | [rendering-and-audio.md](rendering-and-audio.md) | presets, render controls, particles, HUD, `DebugDraw`, `Audio` |
 | [shaders-and-ports.md](shaders-and-ports.md) | shader rules, GPU struct sizes, capability fallbacks, packaging |
+| [prototype-1-friction.md](prototype-1-friction.md) | API friction found while building MONOLITH on the frozen engine |
 
 ## Repository tree
 
@@ -25,7 +26,8 @@ src/
   audio/             Audio (rodio mixer, SFX cache, spatial helpers, music)
   renderer/          Vulkan context, swapchain, pipeline, buffers, camera, HUD,
                      particles, post (HDR + bloom), shadow, DebugDraw, config
-  games/             mod.rs (GameChoice), demo.rs, orb_rush.rs, template.rs
+  games/             mod.rs (GameChoice), demo.rs, orb_rush.rs, monolith.rs,
+                     template.rs
 shaders/             GLSL sources + compiled .spv files
 cmake/               jolt-no-avx.cmake (SSE4.2 Jolt build toolchain)
 assets/              runtime files (currently assets/models/<book>.glb)
@@ -72,6 +74,7 @@ cargo test
 
 # run games (orb-rush is the default)
 cargo run --release -- --game orb-rush
+cargo run --release -- --game monolith
 cargo run --release -- --game demo
 cargo run --release -- --game template
 cargo run                      # debug, validation layers when available

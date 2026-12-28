@@ -14,6 +14,7 @@ use crate::core::time::Time;
 use crate::core::window::{WindowConfig, create_window, set_cursor_captured};
 use crate::core::{EngineContext, Game};
 use crate::games::demo::DemoGame;
+use crate::games::monolith::MonolithGame;
 use crate::games::orb_rush::OrbRushGame;
 use crate::games::template::TemplateGame;
 use crate::games::{GameChoice, game_choice};
@@ -182,5 +183,6 @@ fn main() {
         GameChoice::OrbRush => run_game(OrbRushGame::default()),
         GameChoice::Demo => run_game(DemoGame::default()),
         GameChoice::Template => run_game(TemplateGame::default()),
+        GameChoice::Monolith => run_game(MonolithGame::default()),
     }
 }

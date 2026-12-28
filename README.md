@@ -5,7 +5,7 @@ Rust with Vulkan (`ash`) and `winit`, deliberately limited to Wayland with no
 X11 fallback.
 
 It provides a working renderer, game loop, scene model, asset loader, optional
-audio, a small demo and a playable test game called Orb Rush. The goal is a
+audio, a small demo and playable games called Orb Rush and Monolith. The goal is a
 compact engine that a small team can read and change quickly during a jam,
 without an editor, GUI framework or heavy ECS dependency.
 
@@ -49,9 +49,10 @@ coding agents. `src/games/template.rs` is the minimal starter game
   shadows, inline post-ACES FXAA and named `RenderPreset` quality tiers.
 - Provides a lean wireframe `DebugDraw` overlay for physics colliders and
   raycasts, plus toggleable FXAA and preset controls in the demo.
-- Includes Orb Rush, a 60-second first-person arena test game, and a demo
-  game showing lights, fog, model loading, animated entities, pause, scene
-  save/load, cursor capture and audio.
+- Includes Orb Rush, a 60-second first-person arena test game, Monolith (a
+  three-stage physics-knockdown prototype), and a demo game showing lights,
+  fog, model loading, animated entities, pause, scene save/load, cursor
+  capture and audio.
 - Keeps the Wayland runner separate from the games. Add a new game file in
   `src/games/` and select it from `src/main.rs`.
 
@@ -104,6 +105,7 @@ Orb Rush starts by default. Select a game with `--game`:
 
 ```sh
 cargo run --release -- --game orb-rush
+cargo run --release -- --game monolith
 cargo run --release -- --game demo
 cargo run --release -- --game template
 ```
@@ -232,6 +234,38 @@ pauses a running game.
 | `K` | Spawn an HDR spark burst from GPU compute particles |
 | `I` | Toggle the 5120-instance shadowed cube stress field |
 | `Escape` | Exit |
+
+## Monolith
+
+Monolith (`--game monolith`) is a minimalist, high-contrast 3D physics-
+knockdown game built only on the existing engine APIs. A dark gallery floor
+and pedestal hold three handcrafted stages: `ARCH` (two pillars and a lintel
+over one core, 5 shots), `GATE` (a frame with a hinged pendulum barrier
+between two cores, 7 shots) and `CITADEL` (a stacked colonnade with cross
+beams and three cores, 9 shots). Glowing cores shatter when they fall below
+the pedestal or take a strong hit; a short combo window multiplies score.
+
+| Input | Action |
+|-------|--------|
+| `Enter` | Start from the menu; advance from stage clear; restart after victory/game over |
+| `W` `A` `S` `D` | Move on a bounded ring around the pedestal |
+| Mouse | Look around (left click captures the pointer if needed) |
+| `Space` | Jump while playing; also advances from stage clear |
+| `Left Click` | Fire a fast CCD kinetic orb (1 shot) |
+| `E` | Jolt raycast pulse with a point impulse at the hit (1 shot) |
+| `Escape` | Pause or resume; releases pointer capture on pause |
+| `R` | Restart the current stage; full run restart from victory/game over |
+| `F2` | Cycle `RenderPreset`: Low -> Balanced -> Ultra |
+| `F3` | Toggle wireframe `DebugDraw` physics overlay (off by default) |
+| `V` | Toggle master audio mute |
+
+`RenderPreset::Balanced` is applied on start. Every stage load and reset
+replaces the world, rebuilds lights, resets the persistent `PhysicsWorld` and
+re-registers the Stage 2 hinge constraint, so no entities, lights, bodies or
+constraints leak. Optional spatial SFX hooks use `assets/audio/monolith_fire.wav`,
+`monolith_pulse.wav`, `monolith_impact.wav`, `monolith_shatter.wav` and
+`monolith_clear.wav`; missing files stay silent. `docs/prototype-1-friction.md`
+records the API friction found while building it.
 
 ## Assets
 
@@ -395,15 +429,15 @@ projections negate Y and map depth to `[0, 1]`.
 | `src/input/` | Keyboard, mouse and scroll state with per-frame pressed/released edges |
 | `src/audio/` | Optional `rodio` mixer, looping music and one-shot sound effects |
 | `src/physics/` | `Aabb`, `Ray`, `Sphere`, pure-math helpers, `PhysicsWorld` Jolt wrapper in `jolt.rs` |
-| `src/games/` | `demo.rs` (`DemoGame`), `orb_rush.rs` (`OrbRushGame`), `template.rs` (`TemplateGame`) and `--game` selection |
+| `src/games/` | `demo.rs` (`DemoGame`), `orb_rush.rs` (`OrbRushGame`), `monolith.rs` (`MonolithGame`), `template.rs` (`TemplateGame`) and `--game` selection |
 | `src/main.rs` | Minimal Wayland `ApplicationHandler` runner and game selection |
 
 ### Game loop and API
 
 Implement `crate::core::Game`, add the game to `src/games/`, and select it in
 `src/main.rs`. The runner passes `--game <name>` from `std::env::args`; the
-default is `orb-rush`, `--game demo` runs `DemoGame` and `--game template` runs
-the minimal starter game. `src/games/template.rs` is the clean base for a new
+default is `orb-rush`, `--game monolith` runs `MonolithGame`, `--game demo` runs
+`DemoGame` and `--game template` runs the minimal starter game. `src/games/template.rs` is the clean base for a new
 game: persistent `PhysicsWorld`, pause/focus-loss handling, clean `R` reset,
 minimal HUD and commented audio/particle/`DebugDraw` hooks.
 

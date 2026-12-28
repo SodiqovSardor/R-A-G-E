@@ -1,5 +1,45 @@
 # Changelog
 
+## 2026-12-28 — Prototype 1: MONOLITH (`--game monolith`)
+
+### Added
+- `src/games/monolith.rs`: three-stage first-person physics-knockdown game
+  (ARCH / GATE / CITADEL) with menu, playing, stage clear, pause, victory and
+  game-over states. Owns a `World`, a persistent `PhysicsWorld` and the camera.
+  - Left click fires a CCD sphere projectile; `E` raycasts with Jolt and
+    applies a point impulse at the hit. Both cost one shot.
+  - Cores shatter by falling below the pedestal or by speed threshold, award
+    combo-multiplied score, emit a particle burst and show a toast.
+  - Stage 2 uses `create_hinge_constraint` for a swinging pendulum barrier;
+    all stage loads rebuild world, lights, bodies and the constraint cleanly.
+  - `WASD` ring movement + `Space` jump, mouse look, `Escape` pause with pointer
+    release, focus-loss pause, `R` stage/run restart, `F2` preset cycle,
+    `F3` DebugDraw toggle (off by default), `V` mute, shot recoil, minimal HUD.
+  - Silent-when-missing spatial audio hooks for `monolith_fire.wav`,
+    `monolith_pulse.wav`, `monolith_impact.wav`, `monolith_shatter.wav` and
+    `monolith_clear.wav` via `preload_sfx`, `play_sfx_at` and
+    `play_sfx_varied`.
+  - 7 pure-CPU tests for stage spawns, constraint registration, reset cleanup,
+    shatter/combo scoring, stage-to-victory flow, out-of-ammo game over,
+    score rollback on restart and pause/focus-loss behavior.
+- `docs/prototype-1-friction.md`: honest log of API friction from building on
+  the frozen engine (no engine changes were needed).
+- `GameChoice::Monolith` and `--game monolith` parsing in `src/games/mod.rs`
+  and `src/main.rs`; parsing test extended.
+- README mentions MONOLITH and its controls; docs index links the friction log.
+
+### Verification
+- `cargo build`: 0 warnings.
+- `cargo test`: 101 passed, 0 failed (94 previous + 7 monolith tests).
+- Debug smokes (`--game monolith`, `template`, `demo`, `orb-rush`): 4 seconds,
+  exit 124, zero Vulkan validation errors; book GLB loads in demo/orb-rush.
+- `./package.sh`: passed; `dist/rage-linux-wayland/THIRD_PARTY_LICENSES.txt`
+  present; packaged `--game monolith` ran 4 seconds from `/tmp` with zero
+  validation errors; `dist/` removed.
+- Not checked interactively: live play feel, shatter/collision tuning across
+  all stages, HUD layout on screen, and real audio playback (asset files are
+  still absent).
+
 ## 2026-12-28 — Engine docs, AGENTS.md and starter template
 
 ### Added
