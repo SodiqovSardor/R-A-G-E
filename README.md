@@ -9,6 +9,11 @@ audio, a small demo and a playable test game called Orb Rush. The goal is a
 compact engine that a small team can read and change quickly during a jam,
 without an editor, GUI framework or heavy ECS dependency.
 
+The code-accurate API reference lives in `docs/` (start at `docs/README.md`).
+`AGENTS.md` lists the engine invariants and verification commands for AI
+coding agents. `src/games/template.rs` is the minimal starter game
+(`--game template`).
+
 ## What it does
 
 - Opens a Wayland window with a Vulkan swapchain, depth buffer and resizable
@@ -100,6 +105,7 @@ Orb Rush starts by default. Select a game with `--game`:
 ```sh
 cargo run --release -- --game orb-rush
 cargo run --release -- --game demo
+cargo run --release -- --game template
 ```
 
 For a debug build with Vulkan validation layers enabled when available:
@@ -300,7 +306,7 @@ rapid physics impacts do not clip or sound robotic.
 
 ### HUD
 
-The HUD is a single batched draw call that shares the main render pass. It uses
+The HUD is a single batched draw call in the swapchain pass, after tone mapping/FXAA and `DebugDraw`. It uses
 one procedural 8x8 ASCII bitmap font atlas with a solid white cell for shapes.
 
 Access the draw list through `Renderer::hud_mut()` and clear it each frame:
@@ -322,82 +328,61 @@ are dropped without panicking.
 
 Scenes are saved as pretty-printed JSON. A scene stores:
 
-- environment settings (clear color, ambient, sun, fog and gravity)
+- environment settings (clear color, ambient, sun, fog, gravity, shadow
+  resolution, bloom mips, exposure and FXAA)
 - point lights
 - game phase
-- entities (name, tag, transform, mesh key, tint, visibility, spin velocity,
-  collider, velocity, restitution and lifetime)
+- entities (name, tag, transform with optional quaternion orientation, mesh
+  key, tint, visibility, spin velocity, collider, velocity, angular velocity,
+  restitution and lifetime)
 
-Example:
+See `docs/scene-and-assets.md` for the full schema. Old scene JSON still loads:
+missing fields use serde defaults and the legacy `"mesh_id"` integer is mapped
+to `builtin:cube` / `builtin:sphere` / `builtin:plane`. A current entity uses:
 
 ```json
 {
-  "environment": {
-    "clear_color": [0.06, 0.08, 0.14, 1.0],
-    "ambient_color": [0.22, 0.26, 0.34],
-    "ambient_ground_factor": 0.35,
-    "sun_direction": [0.45, 0.8, 0.35],
-    "sun_color": [1.0, 0.95, 0.85],
-    "sun_intensity": 1.1,
-    "fog_enabled": false,
-    "fog_color": [0.06, 0.08, 0.14],
-    "fog_start": 14.0,
-    "fog_end": 46.0,
-    "gravity": 9.8
+  "name": "crate",
+  "tag": "stack",
+  "transform": {
+    "position": [0.0, 0.5, 0.0],
+    "rotation": [0.0, 0.0, 0.0],
+    "scale": [1.0, 1.0, 1.0]
   },
-  "point_lights": [],
-  "phase": "playing",
-  "entities": [
-    {
-      "name": "crate",
-      "transform": {
-        "position": [0.0, 0.5, 0.0],
-        "rotation": [0.0, 0.0, 0.0],
-        "scale": [1.0, 1.0, 1.0]
-      },
-      "mesh_id": 0,
-      "tint": [1.0, 1.0, 1.0, 1.0],
-      "visible": true,
-      "spin": [0.0, 0.0, 0.0]
-    }
-  ]
+  "mesh_key": "builtin:cube",
+  "tint": [1.0, 1.0, 1.0, 1.0],
+  "visible": true,
+  "spin": [0.0, 0.0, 0.0]
 }
 ```
 
 ## Shaders and GPU layout
 
-Shader sources live in `shaders/`:
-
-- `standard.vert`
-- `standard.frag`
-- `hud.vert`
-- `hud.frag`
+Shader sources live in `shaders/` (see `docs/shaders-and-ports.md` for the full
+rules and GPU struct table): `standard.vert/.frag`, `shadow.vert/.frag`,
+`sky.vert/.frag`, `particle.vert/.frag`, `particle_sim.comp`,
+`particle_finalize.comp`, `fullscreen.vert`, `bloom_downsample.frag`,
+`bloom_upsample.frag`, `post.frag`, `hud.vert/.frag` and
+`debug_line.vert/.frag`.
 
 The standard pipeline uses:
 
-- Set 0, binding 0: `SceneUBO`
-  - view-projection matrix
-  - camera position
-  - sun direction and intensity
-  - sun color
-  - ambient color and ground factor
-  - fog color/enabled flag and fog start/end
-  - point light count and 8 point light records
-- Set 1, binding 0: combined image sampler for albedo
-- Vertex/fragment push constants (112 bytes):
-  - model matrix
-  - base color (multiplied by entity tint)
-  - emissive color and unlit flag
-  - specular strength, shininess, alpha cutoff and spare value
+- Set 0: `SceneUBO` (binding 0), instanced `Instance` SSBO (binding 1) and
+  shadow map sampler (binding 2)
+- Set 1: material samplers (binding 0 albedo, 1 normal, 2 metallic-roughness,
+  3 emissive, 4 occlusion)
+- Vertex/fragment push constants (64 bytes): `base_color`, `emissive_unlit`,
+  `surface_params` and `extra` (`vec4` fields)
 
-GPU structs are `#[repr(C)]` and use `vec4`/`[f32; 4]` fields instead of bare
-`vec3` so std140 alignment is explicit. `SceneUbo` is 432 bytes,
-`PointLightUniform` is 32 bytes and `PushConstants` is 112 bytes. Unit tests
-assert those sizes.
+GPU structs are `#[repr(C)]` and use `vec4`/`[f32; 4]` fields so std140
+alignment is explicit. Unit tests assert sizes: `SceneUbo` 592 bytes,
+`PointLightUniform` 32, `PushConstants` 64, `ShadowPushConstants` 64,
+`PostPushConstants` 32, `InstanceData` 80, `HudVertex` 32, `Particle` 64,
+`ParticleUniform` 256, `DebugVertex` 28 and `DebugPushConstants` 64.
 
 The camera uses custom right-handed matrices with `Mat4::from_cols`:
-`look_at_rh` and `perspective_rh_vk`. The Vulkan projection negates Y and maps
-depth to `[0, 1]`.
+`look_at_rh`, `perspective_rh_vk` and `orthographic_rh_vk`. The Vulkan
+projections negate Y and map depth to `[0, 1]`.
 
 ## Engine architecture
 
@@ -410,14 +395,17 @@ depth to `[0, 1]`.
 | `src/input/` | Keyboard, mouse and scroll state with per-frame pressed/released edges |
 | `src/audio/` | Optional `rodio` mixer, looping music and one-shot sound effects |
 | `src/physics/` | `Aabb`, `Ray`, `Sphere`, pure-math helpers, `PhysicsWorld` Jolt wrapper in `jolt.rs` |
-| `src/games/` | `demo.rs` (`DemoGame`), `orb_rush.rs` (`OrbRushGame`) and `--game` selection |
+| `src/games/` | `demo.rs` (`DemoGame`), `orb_rush.rs` (`OrbRushGame`), `template.rs` (`TemplateGame`) and `--game` selection |
 | `src/main.rs` | Minimal Wayland `ApplicationHandler` runner and game selection |
 
 ### Game loop and API
 
 Implement `crate::core::Game`, add the game to `src/games/`, and select it in
 `src/main.rs`. The runner passes `--game <name>` from `std::env::args`; the
-default is `orb-rush` and `--game demo` runs `DemoGame`.
+default is `orb-rush`, `--game demo` runs `DemoGame` and `--game template` runs
+the minimal starter game. `src/games/template.rs` is the clean base for a new
+game: persistent `PhysicsWorld`, pause/focus-loss handling, clean `R` reset,
+minimal HUD and commented audio/particle/`DebugDraw` hooks.
 
 ```rust
 pub trait Game {
@@ -475,7 +463,7 @@ requests another redraw.
   order; HDR prefers `R16G16B16A16_SFLOAT` and checks linear filtering
 - Swapchain image count clamp, composite alpha selection, MAILBOX preferred
   with FIFO fallback, and graphics+compute queue preference
-- Five standard material pipelines plus shadow, sky, particle, fullscreen,
+- Eight standard material pipelines (blend x mask x double-sided) plus shadow, sky, particle, fullscreen,
   bloom downsample/upsample, post, debug-line and HUD pipelines
 - Resize destroys and recreates surface-dependent targets, framebuffers,
   descriptor sets and command buffers; `0x0` extents are ignored cleanly

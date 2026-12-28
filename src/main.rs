@@ -15,6 +15,7 @@ use crate::core::window::{WindowConfig, create_window, set_cursor_captured};
 use crate::core::{EngineContext, Game};
 use crate::games::demo::DemoGame;
 use crate::games::orb_rush::OrbRushGame;
+use crate::games::template::TemplateGame;
 use crate::games::{GameChoice, game_choice};
 use crate::input::Input;
 use crate::renderer::Renderer;
@@ -117,6 +118,7 @@ impl<G: Game> ApplicationHandler for App<G> {
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state == ElementState::Pressed
                     && event.physical_key == PhysicalKey::Code(KeyCode::Escape)
+                    && !game.handles_escape()
                 {
                     event_loop.exit();
                     return;
@@ -179,5 +181,6 @@ fn main() {
     match game_choice(std::env::args().skip(1)) {
         GameChoice::OrbRush => run_game(OrbRushGame::default()),
         GameChoice::Demo => run_game(DemoGame::default()),
+        GameChoice::Template => run_game(TemplateGame::default()),
     }
 }

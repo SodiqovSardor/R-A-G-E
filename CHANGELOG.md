@@ -1,5 +1,32 @@
 # Changelog
 
+## 2026-12-28 — Engine docs, AGENTS.md and starter template
+
+### Added
+- `docs/` API reference (6 pages, read from live source): `README.md` (tree,
+  frame pipeline, commands), `game-api.md`, `scene-and-assets.md`, `physics.md`,
+  `rendering-and-audio.md`, `shaders-and-ports.md`.
+- Root `AGENTS.md` with engine invariants and verification commands for AI
+  coding agents.
+- `src/games/template.rs` (`--game template`): minimal starter with a persistent
+  `PhysicsWorld`, static floor, dynamic cube, sun + point light, `WASD` +
+  `Space`/`Shift` movement, mouse look, `Escape` pause toggle that releases the
+  pointer, focus-loss pause, clean `R` reset, `V` mute, minimal HUD and tests.
+- `Game::handles_escape(&self) -> bool` (default `false`) so the runner's Escape
+  handling stays unchanged for `demo`/`orb-rush` while the template handles
+  Escape as pause. `GameChoice::Template` and `--game template` parsing added.
+- README pointer to `docs/`, `AGENTS.md` and `--game template`; corrected the
+  stale shader/GPU size and scene JSON notes.
+
+### Verification
+- `cargo build`: 0 warnings.
+- `cargo test`: 94 passed, 0 failed (91 previous + 3 template tests; parsing
+  test extended).
+- `--game template`, `--game demo`, `--game orb-rush` debug smokes: 4 seconds,
+  book GLB loads in demo/orb-rush, zero Vulkan validation errors.
+- `./package.sh`: passed; `dist/rage-linux-wayland/THIRD_PARTY_LICENSES.txt`
+  present; packaged `--game template` ran from `/tmp`; `dist/` removed.
+
 ## 2026-12-28 — Phase C polish (SSE4.2 build, visuals, audio, debug draw)
 
 ### Build and licensing

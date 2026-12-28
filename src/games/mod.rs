@@ -1,17 +1,20 @@
 pub mod demo;
 pub mod orb_rush;
+pub mod template;
 
 /// Game selected on the command line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GameChoice {
     OrbRush,
     Demo,
+    Template,
 }
 
 fn choice_from_name(name: &str) -> GameChoice {
     match name {
         "demo" => GameChoice::Demo,
         "orb-rush" => GameChoice::OrbRush,
+        "template" => GameChoice::Template,
         _ => GameChoice::OrbRush,
     }
 }
@@ -49,11 +52,13 @@ mod tests {
     }
 
     #[test]
-    fn game_choice_parses_demo_and_orb_rush() {
+    fn game_choice_parses_demo_orb_rush_and_template() {
         assert_eq!(game_choice(["--game", "demo"]), GameChoice::Demo);
         assert_eq!(game_choice(["--game", "orb-rush"]), GameChoice::OrbRush);
+        assert_eq!(game_choice(["--game", "template"]), GameChoice::Template);
         assert_eq!(game_choice(["--game=demo"]), GameChoice::Demo);
         assert_eq!(game_choice(["--game=orb-rush"]), GameChoice::OrbRush);
+        assert_eq!(game_choice(["--game=template"]), GameChoice::Template);
         assert_eq!(game_choice(["--other", "--game", "demo"]), GameChoice::Demo);
         assert_eq!(game_choice(["--game", "unknown"]), GameChoice::OrbRush);
     }

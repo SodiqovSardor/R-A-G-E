@@ -168,6 +168,11 @@ pub trait Game {
     fn fixed_update(&mut self, _ctx: &mut EngineContext, _fixed_dt: f32) {}
     fn render(&mut self, _ctx: &mut EngineContext) {}
     fn on_focus_lost(&mut self, _ctx: &mut EngineContext) {}
+    /// Return true when the game handles Escape itself (for example pause)
+    /// instead of the runner exiting on Escape.
+    fn handles_escape(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
