@@ -418,6 +418,7 @@ impl World {
             entity.restitution = entity_data.restitution;
             entity.lifetime = entity_data.lifetime;
             entity.material_override = entity_data.material_override;
+            entity.skin_slot = entity_data.skin_slot;
             entity.id = world.allocate_entity_id();
             world.entities.push(entity);
         }
@@ -659,6 +660,7 @@ mod tests {
         assert_eq!(data.entities[0].effective_mesh_key(), "builtin:sphere");
         assert_eq!(data.entities[0].collider, None);
         assert_eq!(data.entities[0].material_override, None);
+        assert_eq!(data.entities[0].skin_slot, None);
         assert_eq!(data.entities[0].velocity, Vec3::ZERO);
         assert_eq!(data.entities[0].restitution, 0.0);
         assert_eq!(data.entities[0].lifetime, None);
@@ -677,6 +679,7 @@ mod tests {
         assert_eq!(world.entities()[0].mesh_id, 1);
         assert_eq!(world.entities()[0].tag, "");
         assert_eq!(world.entities()[0].collider, None);
+        assert_eq!(world.entities()[0].skin_slot, None);
         assert_eq!(world.entities()[0].velocity, Vec3::ZERO);
         assert_eq!(world.entities()[0].restitution, 0.0);
         assert_eq!(world.entities()[0].lifetime, None);
@@ -746,19 +749,25 @@ mod tests {
         };
         let mut world = World::new();
         world.spawn_entity(
-            Entity::new(Transform::default(), 0).with_material_override(override_),
+            Entity::new(Transform::default(), 0)
+                .with_material_override(override_)
+                .with_skin_slot(3),
         );
         let json = world.to_scene_data().to_json().unwrap();
         assert!(json.contains("material_override"));
+        assert!(json.contains("skin_slot"));
         let parsed = SceneData::from_json(&json).unwrap();
         assert_eq!(parsed.entities[0].material_override, Some(override_));
+        assert_eq!(parsed.entities[0].skin_slot, Some(3));
         let loaded = World::from_scene_data(parsed);
         assert_eq!(loaded.entities()[0].material_override, Some(override_));
+        assert_eq!(loaded.entities()[0].skin_slot, Some(3));
 
         // Entity::new defaults to None and old scene JSON without the field
         // loads with None.
         let fresh = Entity::new(Transform::default(), 0);
         assert_eq!(fresh.material_override, None);
+        assert_eq!(fresh.skin_slot, None);
         let old = r#"{
             "environment": {
                 "clear_color": [0.06, 0.08, 0.14, 1.0],
@@ -789,8 +798,10 @@ mod tests {
         }"#;
         let data = SceneData::from_json(old).unwrap();
         assert_eq!(data.entities[0].material_override, None);
+        assert_eq!(data.entities[0].skin_slot, None);
         let loaded = World::from_scene_data(data);
         assert_eq!(loaded.entities()[0].material_override, None);
+        assert_eq!(loaded.entities()[0].skin_slot, None);
     }
 
     #[test]

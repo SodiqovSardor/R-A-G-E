@@ -31,6 +31,12 @@ coding agents. `src/games/template.rs` is the minimal starter game
   rectangles, bars, outlines, crosshairs and text.
 - Auto-discovers and loads a `.glb` or `.gltf` model from `assets/models/`.
 - Loads PNG/JPEG textures and glTF base-color textures.
+- Supports glTF skeletal animation: skins/joints, inverse bind matrices,
+  translation/rotation/scale clips with Step, Linear and CubicSpline
+  interpolation, CPU pose blending/crossfade, GPU linear blend skinning
+  (`standard_skinned.vert`) with animated shadows (`shadow_skinned.vert`), and
+  zero extra cost on static/instanced meshes. A procedural 3-bone rig is built
+  in code for the demo.
 - Offers a vector-backed world with entities, transforms, tints, spin
   animation, game phases, timers, environment settings, point lights and JSON
   scene save/load.
@@ -176,6 +182,7 @@ a shader source changes.
 | `F2` | Cycle `RenderPreset`: Low -> Balanced -> Ultra |
 | `F3` | Toggle wireframe `DebugDraw` physics colliders (with last `E` raycast hit line/normal for ~1s) |
 | `F4` | Toggle inline FXAA |
+| `F6` | Toggle the procedural 3-bone animated skinned figure beside the book pedestal (shows moving PBR/sky-IBL reflections and moving shadows; `F3` draws its skeleton) |
 | `F5` | Save scene JSON to `assets/scenes/demo_scene.json` |
 | `F9` | Load scene JSON from `assets/scenes/demo_scene.json` |
 | `M` | Toggle background music |
@@ -199,7 +206,8 @@ persistent `PhysicsWorld`; `R` and `F9` rebuild it cleanly, and expired
 lifetime entities are removed from Jolt. The HUD shows the game badge, FPS,
 entity count, particle/telemetry data, physics step time and body/awake
 counts, phase, last raycast hit, crosshair, key hints and a centered pause
-banner. `F` cubes and `O` pyramid cubes stay active until they settle and
+banner. `F6` toggles the procedural skinned 3-bone waving/bobbing figure beside
+the book pedestal (off by default); `F3` also draws its animated skeleton. `F` cubes and `O` pyramid cubes stay active until they settle and
 fall asleep; `E` applies an off-center impulse at the hit point so corner hits
 spin and flip bodies.
 
@@ -574,8 +582,10 @@ Pure-math compatibility helpers in `src/physics/mod.rs`:
 ## Limitations
 
 - Wayland-only; there is no X11 fallback.
-- No skeletal animation or skinning; constraints are code-driven, with no
-  ragdoll or joint editor.
+- Skeletal animation is limited to 128 joints per skin, 32 user skin palette
+  slots (+1 identity slot), and one 4-weight influence set per vertex. Morph
+  targets, IK, state machines and joint editors are not included.
+- Physics constraints are code-driven, with no ragdoll or joint editor.
 - No per-triangle transparency sorting; blended entities are sorted
   back-to-front by entity position.
 - No image-based lighting, SSR or global illumination.

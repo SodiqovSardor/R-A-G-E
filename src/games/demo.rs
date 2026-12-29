@@ -2,11 +2,12 @@ use glam::Vec3;
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 
+use crate::assets::animation::{Animator, procedural_rig};
 use crate::core::window::{TitleUpdater, set_cursor_captured};
 use crate::core::{EngineContext, Game, asset_path};
 use crate::physics::PhysicsWorld;
 use crate::renderer::{CUBE_MESH, PLANE_MESH, Renderer, SPHERE_MESH};
-use crate::scene::entity::{Collider, ColliderShape, Entity};
+use crate::scene::entity::{Collider, ColliderShape, Entity, EntityId, MaterialOverride};
 use crate::scene::transform::Transform;
 use crate::scene::world::{GamePhase, PointLight, World};
 
@@ -25,6 +26,11 @@ pub struct DemoGame {
     debug_draw_enabled: bool,
     last_raycast: Option<(Vec3, Vec3, Vec3)>,
     last_raycast_time: f32,
+    skinned_toggle: bool,
+    skinned_animator: Option<Animator>,
+    skinned_mesh_id: Option<usize>,
+    skinned_slot: usize,
+    skinned_entity: Option<EntityId>,
 }
 
 impl Default for DemoGame {
@@ -40,6 +46,11 @@ impl Default for DemoGame {
             debug_draw_enabled: false,
             last_raycast: None,
             last_raycast_time: 0.0,
+            skinned_toggle: false,
+            skinned_animator: None,
+            skinned_mesh_id: None,
+            skinned_slot: 0,
+            skinned_entity: None,
         }
     }
 }
@@ -208,8 +219,59 @@ impl DemoGame {
 
     fn reload_showcase(&mut self, renderer: &Renderer) {
         self.world = Self::build_showcase(renderer);
+        self.skinned_entity = None;
         self.physics.reset();
         self.physics.sync_from_world(&self.world);
+    }
+
+    fn ensure_skinned_rig(&mut self, renderer: &mut Renderer) {
+        if self.skinned_animator.is_some() {
+            return;
+        }
+        let rig = procedural_rig();
+        match renderer.register_skinned_mesh(&rig.mesh, rig.skin_radius) {
+            Ok(mesh_id) => {
+                let mut animator = Animator::new(rig.skeleton, rig.clips);
+                animator.play(0, true);
+                renderer.update_skin_palette(self.skinned_slot, animator.joint_matrices());
+                self.skinned_animator = Some(animator);
+                self.skinned_mesh_id = Some(mesh_id);
+            }
+            Err(err) => {
+                eprintln!("Warning: failed to register procedural skinned mesh: {err}");
+                self.skinned_toggle = false;
+            }
+        }
+    }
+
+    fn spawn_skinned_entity(&mut self) {
+        let Some(mesh_id) = self.skinned_mesh_id else {
+            return;
+        };
+        if let Some(id) = self.skinned_entity {
+            if self.world.entity_by_id(id).is_some() {
+                return;
+            }
+        }
+        let entity = Entity::new(
+            Transform::from_translation_rotation_scale(
+                Vec3::new(1.2, -1.0, -2.4),
+                Vec3::ZERO,
+                Vec3::splat(0.75),
+            ),
+            mesh_id,
+        )
+        .with_name("skinned_figure")
+        .with_tag("skinned")
+        .with_tint([0.86, 0.56, 0.34, 1.0])
+        .with_material_override(MaterialOverride {
+            metallic: Some(0.35),
+            roughness: Some(0.32),
+            emissive: None,
+        })
+        .with_skin_slot(self.skinned_slot);
+        let index = self.world.spawn_entity(entity);
+        self.skinned_entity = Some(self.world.entities()[index].id);
     }
 
     fn spawn_stack(&mut self) {
@@ -486,6 +548,7 @@ impl Game for DemoGame {
                 }) {
                     Ok(world) => {
                         self.world = world;
+                        self.skinned_entity = None;
                         self.physics.reset();
                         self.physics.sync_from_world(&self.world);
                         println!("Loaded scene {}", scene_path.display());
@@ -534,6 +597,32 @@ impl Game for DemoGame {
                 "FXAA {}",
                 if ctx.renderer.fxaa_enabled() { "ON" } else { "OFF" }
             );
+        }
+        if ctx.input.key_pressed(KeyCode::F6) {
+            self.skinned_toggle = !self.skinned_toggle;
+            if self.skinned_toggle {
+                self.ensure_skinned_rig(&mut ctx.renderer);
+                self.spawn_skinned_entity();
+            } else if let Some(id) = self.skinned_entity.take() {
+                self.world.despawn(id);
+            }
+            println!(
+                "Skinned figure {}",
+                if self.skinned_toggle { "ON" } else { "OFF" }
+            );
+        }
+        if self.skinned_toggle {
+            self.ensure_skinned_rig(&mut ctx.renderer);
+            self.spawn_skinned_entity();
+            if self.world.is_playing() {
+                if let Some(animator) = &mut self.skinned_animator {
+                    animator.update(ctx.time.dt);
+                }
+            }
+            if let Some(animator) = &self.skinned_animator {
+                ctx.renderer
+                    .update_skin_palette(self.skinned_slot, animator.joint_matrices());
+            }
         }
 
         // Overdrive Phase A showcase controls.
@@ -722,7 +811,7 @@ impl Game for DemoGame {
                 sh - 21.0,
                 1.0,
                 [0.82, 0.86, 0.94, 0.95],
-                "K spark  I stress  M music  N sfx",
+                "K spark  I stress  M music  N sfx  F6 skin",
             );
 
             // Centered translucent pause banner.
@@ -760,6 +849,17 @@ impl Game for DemoGame {
         debug.clear();
         if debug_enabled {
             debug.draw_physics_world(world, physics);
+            if self.skinned_toggle {
+                if let Some(animator) = &self.skinned_animator {
+                    if let Some(entity) = self.skinned_entity.and_then(|id| world.entity_by_id(id)) {
+                        debug.draw_skeleton(
+                            animator,
+                            entity.transform.model_matrix(),
+                            [0.35, 0.95, 1.0, 0.9],
+                        );
+                    }
+                }
+            }
             if let Some((origin, point, normal)) = last_raycast {
                 debug.line(origin, point, [1.0, 0.92, 0.25, 0.95]);
                 let normal = normal.normalize_or_zero();

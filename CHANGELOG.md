@@ -1,5 +1,78 @@
 # Changelog
 
+## 2026-12-29 — Phase D: glTF skeletal animation, CPU poses, GPU skinning
+
+### Added
+- `src/assets/animation.rs`: `Skeleton` (`Joint`, parent/child tree, rest poses,
+  `local_to_global`, `skin_palette`), `JointPose`, `Vec3Track` / `QuatTrack`
+  with `Step`, `Linear` and `CubicSpline` (glTF `[in_tangent, value,
+  out_tangent]` triplets, tangent terms scaled by segment duration `td`),
+  `AnimationClip`, and `Animator` (`play`, `crossfade`, `set_speed`,
+  `set_paused`, `update` with dt guards, `joint_matrices`,
+  `joint_world_positions`, `bone_world_matrix`). Shortest-path `Quat::slerp`
+  crossfades; empty clips, single keys, non-unit quaternions and missing
+  inverse binds are guarded.
+- `procedural_rig()`: pure-CPU 3-bone waving/bobbing figure (torso + arm +
+  forearm, 72 vertices, 2 s looping clip) used by the demo `F6` toggle and
+  tests; `compute_skin_radius` for conservative skinned culling.
+- glTF loader (`src/assets/mesh.rs`): parses node parent/child tree, `skins`
+  (`joints`, `inverseBindMatrices`, default identity), `animations`
+  (`Translation`/`Rotation`/`Scale`), and `JOINTS_0`/`WEIGHTS_0` (`u8`/`u16`
+  joints, normalized `u8`/`u16`/`f32` weights re-normalized with zero-sum
+  joint-0 fallback). `MAX_JOINTS_PER_SKIN = 128` cap warns and truncates;
+  invalid joint/buffer indices are clamped safely. Static meshes keep the
+  existing path unchanged.
+- Skinned GPU path: 76-byte `SkinnedVertex` (base fields + `u32x4` joints +
+  `f32x4` weights) in device-local buffers, per-frame host-visible joint
+  palette SSBO (`MAX_FRAMES_IN_FLIGHT = 2`), `MAX_SKIN_SLOTS = 32` user slots +
+  1 identity slot, dynamic descriptor set 0 binding `3`
+  (`STORAGE_BUFFER_DYNAMIC`, vertex stage) with per-slot slices aligned to
+  `min_storage_buffer_offset_alignment`.
+- Skinned shaders `standard_skinned.vert` (linear blend skinning, guarded
+  inverse-transpose normals, `flat` `surface_override`/`emissive_override`
+  matching `standard.frag`) and `shadow_skinned.vert` (depth-only animated
+  shadows), with `standard_skinned_pipeline`, `shadow_skinned` and
+  `shadow_skinned_double_sided` pipelines. Static `standard.vert`/`shadow.vert`
+  have no skinning branch.
+- Renderer API: `register_skinned_mesh(&SkinnedMeshData, skin_radius)`,
+  `update_skin_palette(slot, &[Mat4])`, `mesh_rig(mesh_id)` returning
+  `SkinnedRigData { skeleton, clips, skin_radius }`. Skinned meshes batch by
+  `(skinned, pipeline, material, mesh, slot)` in shadow and HDR passes; culling
+  uses conservative skeleton-reach spheres.
+- `Entity.skin_slot: Option<usize>` / builder `with_skin_slot`, serialized
+  with `#[serde(default)]` (old scene JSON still loads with `None`).
+- `DebugDraw::draw_skeleton(animator, model, color)`: parent->child bone lines
+  plus tiny joint axis crosses.
+- Demo `F6`: toggles the procedural skinned figure beside the book pedestal
+  (off by default; default view unchanged). `F3` DebugDraw also shows the
+  animated skeleton. Sound/key hints updated.
+
+### Changed
+- `docs/scene-and-assets.md`, `docs/rendering-and-audio.md`,
+  `docs/shaders-and-ports.md`, `docs/README.md`, `README.md` updated for
+  skeletal data, renderer API, descriptor/SSBO layout, GPU sizes and keys.
+  Removed the old "no skeletal animation" limitation; documented the 128-joint
+  and 4-weight-per-vertex limits instead.
+- Inspected dependency: `gltf` 1.4.1 in `Cargo.lock` with default features
+  (`import`, `utils`, `names`) enabled; no new crates added.
+
+### Verification
+- `./build_shaders.sh`: all shaders including `standard_skinned.vert` and
+  `shadow_skinned.vert` compile under `glslc --target-env=vulkan1.1`.
+- `cargo build`: 0 warnings.
+- `cargo test`: 122 passed, 0 failed (113 previous + 9 new tests).
+- Debug smokes (`--game demo`, `monolith`, `template`, `orb-rush`): 4 s each,
+  exit 124, zero Vulkan validation errors, book GLB loaded in all runs.
+- Forced-skinned `--game demo` smoke (temporary default toggle ON, reverted):
+  4 s, exit 124, zero validation errors, skinned PBR + shadow pipelines
+  exercised with the procedural rig.
+- `./package.sh`: exit 0, 0 build warnings,
+  `dist/rage-linux-wayland/THIRD_PARTY_LICENSES.txt` present and both new
+  `.spv` shaders staged; packaged `--game demo` smoke from `/tmp` ran 4 s
+  (exit 124) with zero validation errors; `dist/` removed.
+- Not checked interactively: on-screen look of the skinned figure, its moving
+  shadows/reflections, skeleton wireframe appearance, and HUD key-hint layout.
+
 ## 2026-12-28 — Engine follow-up: review sharp edges from Prototype 1
 
 ### Added

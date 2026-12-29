@@ -6,7 +6,7 @@ signature, default and size here was read from the current `src/` tree.
 | Page | Covers |
 |------|--------|
 | [game-api.md](game-api.md) | `Game` trait, runner, `Camera`, `Timer`, new-game checklist |
-| [scene-and-assets.md](scene-and-assets.md) | `World`, entities, `Transform`, mesh/model loading, scene JSON |
+| [scene-and-assets.md](scene-and-assets.md) | `World`, entities, `Transform`, mesh/model loading, skeletal animation/skinning, scene JSON |
 | [physics.md](physics.md) | `PhysicsWorld` (Jolt 5.7), colliders, queries, constraints, math helpers |
 | [rendering-and-audio.md](rendering-and-audio.md) | presets, render controls, particles, HUD, `DebugDraw`, `Audio` |
 | [shaders-and-ports.md](shaders-and-ports.md) | shader rules, GPU struct sizes, capability fallbacks, packaging |
@@ -21,7 +21,9 @@ src/
                      time.rs (Time, fixed steps), window.rs (Wayland window, capture)
   input/             key/mouse/scroll state, mouse delta, focus-loss clearing
   scene/             entity.rs, transform.rs, world.rs (World, EnvironmentSettings, Timer)
-  assets/            mesh.rs (glTF/GLB loader), texture.rs (image decode, GpuTexture)
+  assets/            mesh.rs (glTF/GLB loader + skin parsing), animation.rs
+                     (skeleton, clips, Animator, procedural rig), texture.rs
+                     (image decode, GpuTexture)
   physics/           mod.rs (pure math helpers), jolt.rs (PhysicsWorld wrapper)
   audio/             Audio (rodio mixer, SFX cache, spatial helpers, music)
   renderer/          Vulkan context, swapchain, pipeline, buffers, camera, HUD,
@@ -47,14 +49,20 @@ Runner order in `src/main.rs` (`WindowEvent::RedrawRequested`):
 
 Renderer order in `Renderer::draw_scene`:
 
-1. Build visible draw lists (rotated world AABB frustum culling, opaque sort by
-   pipeline/material/mesh, blend sorted back-to-front). Build shadow casters.
-2. **Shadow pass**: depth-only directional map, instanced batches.
+1. Build visible draw lists (rotated world AABB frustum culling; skinned
+   entities use conservative skeleton-reach spheres; opaque sort by
+   static/skinned pipeline/material/mesh, blend sorted back-to-front). Build
+   shadow casters.
+2. **Shadow pass**: depth-only directional map, instanced batches (static
+   `shadow` pipelines and skinned `shadow_skinned` pipelines with per-slot
+   joint palettes).
 3. **Compute particles**: simulation + compaction/indirect write (runs before
    the HDR pass so depth collision reads the previous depth state; skipped when
    GPU particles are unsupported).
 4. **HDR pass**: procedural sky, then opaque / alpha-mask / alpha-blend PBR
-   geometry, then additive particle billboards.
+   geometry (static `standard` or skinned `standard_skinned` pipelines, sharing
+   per-frame instance and joint palette SSBOs), then additive particle
+   billboards.
 5. **Bloom**: downsample then upsample chain, `0..=5` mips.
 6. **Swapchain pass**: fullscreen post (bloom add, exposure, ACES, inline
    post-ACES FXAA), then `DebugDraw` line overlay, then batched HUD.

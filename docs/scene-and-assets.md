@@ -37,7 +37,8 @@ immediate one-call despawn + unregister.
 `transform: Transform`, `mesh_id: usize`, `tint: [f32; 4]`, `visible: bool`,
 `spin: Vec3`, `collider: Option<Collider>`, `velocity: Vec3`,
 `angular_velocity: Vec3`, `restitution: f32`, `lifetime: Option<f32>`,
-`material_override: Option<MaterialOverride>`.
+`material_override: Option<MaterialOverride>`, `skin_slot: Option<usize>`
+(renderer skin palette slot; `None` keeps the static instanced path).
 
 `MaterialOverride` fields (all `Option`, default `None`): `metallic: Option<f32>`
 (`0..=1`), `roughness: Option<f32>` (`0..=1`/min 0.04 in shader),
@@ -60,13 +61,14 @@ name/tag, white tint, visible, no collider/velocity/lifetime):
 .with_restitution(f32)
 .with_lifetime(Option<f32>)
 .with_material_override(MaterialOverride)
+.with_skin_slot(usize)
 ```
 
 `EntityData` (serialized form) defaults: `name = ""`, `tag = ""`,
 `transform` required, `mesh_key = ""`, `tint = [1, 1, 1, 1]`, `visible = true`,
 `spin = [0, 0, 0]`, `collider = None`, `velocity = [0, 0, 0]`,
 `angular_velocity = [0, 0, 0]`, `restitution = 0.0`, `lifetime = None`,
-`material_override = None`. Legacy `mesh_id` is accepted on read
+`material_override = None`, `skin_slot = None`. Legacy `mesh_id` is accepted on read
 (`legacy_mesh_id`) and never written.
 `effective_mesh_key()` returns `mesh_key` if non-empty, else the legacy
 `mesh_id` mapped through `builtin_mesh_key`, else `builtin:cube`.
@@ -108,6 +110,9 @@ in `src/scene/entity.rs`: `MESH_KEY_CUBE`, `MESH_KEY_SPHERE`, `MESH_KEY_PLANE`,
 | `model_local_bounds` | `fn model_local_bounds(&self, relative_path: &str) -> Option<(Vec3, Vec3)>` | Local AABB `(min, max)` |
 | `mesh_key` | `fn mesh_key(&self, mesh_id: usize) -> Option<&str>` | Model/normalized key for a mesh id |
 | `resolve_mesh_key` | `fn resolve_mesh_key(&mut self, mesh_key: &str) -> Option<usize>` | Cached model key or `load_model`; `builtin:` keys return `None` |
+| `register_skinned_mesh` | `fn register_skinned_mesh(&mut self, data: &SkinnedMeshData, skin_radius: f32) -> Result<usize, String>` | Uploads a dedicated skinned vertex buffer (default material), returns mesh id |
+| `update_skin_palette` | `fn update_skin_palette(&mut self, slot: usize, joint_matrices: &[Mat4])` | Copies a mesh-local joint palette into user slot `0..MAX_SKIN_SLOTS`; out-of-range slots warn once; padded/truncated to `MAX_JOINTS_PER_SKIN`, non-finite -> identity |
+| `mesh_rig` | `fn mesh_rig(&self, mesh_id: usize) -> Option<&SkinnedRigData>` | Skeleton + clips parsed for a glTF skinned mesh (`None` for static/procedural meshes) |
 
 Model loader (`src/assets/mesh.rs`): `normalize_model_key(&str) -> String`
 (strips `assets/`, backslashes, absolute asset root), `find_model_file(dir)`
@@ -116,6 +121,58 @@ Result<LoadedAsset, String>`, and compatibility `load_gltf_mesh`. Loaded data
 keeps node transforms, normals, 0..=1 UVs, vertex colors, PBR factors and
 base-color/normal/metallic-roughness/emissive/occlusion maps, unlit and alpha
 modes. Missing/non-triangle primitives warn and are skipped.
+
+`LoadedMesh` has `skinned: Option<LoadedSkinnedMesh>` (`mesh: SkinnedMeshData`,
+`skeleton: Skeleton`, `clips: Vec<AnimationClip>`, `skin_radius: f32`).
+`load_gltf_asset` parses the full node parent/child tree, glTF `skins`
+(`joints` + `inverseBindMatrices`, default identity when missing), and
+`animations` (`Translation`, `Rotation`, `Scale` channels with `Step`, `Linear`
+and `CubicSpline`). Primitives whose node has a skin and which carry `JOINTS_0`
++ `WEIGHTS_0` (`u8`/`u16` joint indices, normalized `u8`/`u16`/`f32` weights)
+become skinned meshes; vertices stay in mesh-local bind space (no node world
+baking) and weights are re-normalized per vertex with a joint-0 weight-1
+fallback for zero sums. Invalid joint indices clamp to 0; skins above
+`MAX_JOINTS_PER_SKIN` (128) warn and truncate. Unskinned primitives use the
+existing static path unchanged. `load_model` uploads skinned primitives to the
+skinned vertex buffer and stores their rig in `Renderer::mesh_rig`.
+
+## Skeletal animation (`src/assets/animation.rs`)
+
+Pure-CPU pose evaluation and blending. `MAX_JOINTS_PER_SKIN = 128`.
+
+- `Joint { name, parent: Option<usize>, rest: JointPose { translation,
+  rotation, scale }, inverse_bind: Mat4 }`; `Skeleton { joints, children }`
+  with `new`, `joint_count`, `parent`, `children_of`, `rest_poses`,
+  `local_to_global(&[JointPose]) -> Vec<Mat4>` and `skin_palette(&[JointPose])
+  -> Vec<Mat4>` (`global_joint * inverse_bind`, mesh-local). Invalid parents
+  become roots; cycles are guarded.
+- `Vec3Track` / `QuatTrack` store sorted finite keyframes, optional cubic
+  in/out tangents, and `Interpolation::{Step, Linear, CubicSpline}`. glTF cubic
+  tracks store `[in_tangent, value, out_tangent]` triplets; tangent terms scale
+  by the segment duration `td = t_{k+1} - t_k` per glTF 2.0 Appendix C. Rotation
+  linear blends use shortest-path `Quat::slerp`; results normalize safely.
+  Tracks with <2 keyframes return a constant value; missing tangents fall back
+  to linear.
+- `AnimationClip { name, duration, translation_tracks, rotation_tracks,
+  scale_tracks }` with `new`, `add_translation`/`add_rotation`/`add_scale`,
+  `recompute_duration`, `sample(&Skeleton, time) -> Vec<JointPose>`.
+- `Animator::new(skeleton, clips)` + `play(clip_index, looping)`,
+  `crossfade(clip_index, duration, looping)` (linear translation/scale,
+  shortest-path slerp rotation; <=0/NaN duration switches immediately),
+  `set_speed`, `set_paused`, `update(dt)` (negative/NaN ignored, dt clamped to
+  `0..=4.0` seconds), `joint_matrices() -> &[Mat4]`,
+  `joint_world_positions(model) -> Vec<Vec3>`,
+  `bone_world_matrix(joint_index, model) -> Option<Mat4>` (socket attachment),
+  `skeleton()`, `clips()`, `current_clip()`, `clip_time()`, `is_looping()`,
+  `is_paused()`, `speed()`. Empty clips / missing poses / invalid indices fall
+  back safely.
+- `procedural_rig() -> ProceduralRig { mesh, skeleton, clips, skin_radius }`
+  builds a 3-bone waving/bobbing figure (torso -> upper arm -> forearm, 72
+  vertices, 2-second looping `wave_bob` clip) with no asset files, used by the
+  demo (`F6`) and tests. `compute_skin_radius(&Skeleton, &[SkinnedVertex]) ->
+  f32` gives a conservative mesh-local radius covering animated limbs.
+- `SkinnedRigData { skeleton, clips, skin_radius }` is the bundle returned by
+  `Renderer::mesh_rig`.
 
 At startup `Renderer::new` calls `load_default_model()`, which scans
 `assets/models/`, loads the discovered file, and sets `has_model()`,

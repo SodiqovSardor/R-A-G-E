@@ -19,13 +19,15 @@ use ash::{Device, vk};
 use glam::{Mat4, Vec3};
 use winit::window::Window;
 
+use crate::assets::animation::{MAX_JOINTS_PER_SKIN, SkinnedRigData};
 use crate::assets::mesh::{self, LoadedMaterial};
 use crate::assets::texture::{self, GpuTexture, TextureData};
 use crate::core::{asset_path, cache_path};
 use crate::input::Input;
 use crate::physics::Aabb;
 use crate::renderer::buffers::{
-    GpuBuffer, GpuMesh, MeshData, StagingBuffer, cube_mesh, plane_mesh, uv_sphere_mesh,
+    GpuBuffer, GpuMesh, MeshData, SkinnedMeshData, StagingBuffer, cube_mesh, plane_mesh,
+    uv_sphere_mesh,
 };
 use crate::renderer::camera::Camera;
 use crate::renderer::config::{
@@ -55,6 +57,11 @@ pub const MAX_FRAMES_IN_FLIGHT: usize = 2;
 /// Maximum point lights uploadable per frame (matches `PointLightData[8]` in the shaders).
 pub const MAX_POINT_LIGHTS: usize = 8;
 pub const INSTANCE_STRESS_COUNT: usize = 20 * 16 * 16;
+/// User-addressable skin palette slots (index 0..MAX_SKIN_SLOTS). One extra
+/// identity slot is reserved for unbound/fallback skinned draws.
+pub const MAX_SKIN_SLOTS: usize = 32;
+const SKIN_IDENTITY_SLOT: usize = MAX_SKIN_SLOTS;
+const TOTAL_SKIN_SLOTS: usize = MAX_SKIN_SLOTS + 1;
 const SHADOW_HALF_EXTENT: f32 = 22.0;
 const BLOOM_STRENGTH: f32 = 0.12;
 
@@ -84,6 +91,28 @@ pub struct InstanceData {
     pub surface_override: [f32; 4],
     /// Linear HDR emissive override when `surface_override.z > 0.5`.
     pub emissive_override: [f32; 4],
+}
+
+/// Align `value` up to a power-of-two alignment (0/1 means no padding).
+pub fn align_up(value: usize, alignment: usize) -> usize {
+    let alignment = alignment.max(1);
+    let remainder = value % alignment;
+    if remainder == 0 {
+        value
+    } else {
+        value + (alignment - remainder)
+    }
+}
+
+fn identity_palette_bytes() -> Vec<u8> {
+    let identity = [Mat4::IDENTITY; MAX_JOINTS_PER_SKIN];
+    unsafe {
+        std::slice::from_raw_parts(
+            identity.as_ptr() as *const u8,
+            std::mem::size_of_val(&identity),
+        )
+        .to_vec()
+    }
 }
 
 /// Convert an optional entity material override into the two instance columns.
@@ -222,6 +251,7 @@ struct FrameResources {
     scene_set: vk::DescriptorSet,
     instance_buffer: GpuBuffer,
     instance_capacity: usize,
+    joint_palette_buffer: GpuBuffer,
     hud_vertex_buffer: GpuBuffer,
     debug_vertex_buffer: GpuBuffer,
 }
@@ -233,6 +263,8 @@ struct DrawItem {
     tint: [f32; 4],
     surface_override: [f32; 4],
     emissive_override: [f32; 4],
+    /// Resolved palette slot when this is a skinned mesh; `None` = static path.
+    skin_slot: Option<usize>,
 }
 
 struct DrawBatch {
@@ -242,6 +274,7 @@ struct DrawBatch {
     base_instance: u32,
     count: u32,
     push: PushConstants,
+    skin_slot: Option<usize>,
 }
 
 struct ShadowBatch {
@@ -249,6 +282,15 @@ struct ShadowBatch {
     mesh_id: usize,
     base_instance: u32,
     count: u32,
+    skin_slot: Option<usize>,
+}
+
+struct ShadowItem {
+    double_sided: bool,
+    mesh_id: usize,
+    model: Mat4,
+    tint: [f32; 4],
+    skin_slot: Option<usize>,
 }
 
 pub fn draw_sort_key(pipeline_key: (bool, bool, bool), material: usize, mesh: usize) -> (u8, usize, usize) {
@@ -346,12 +388,15 @@ fn update_post_set(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn update_scene_set(
     device: &Device,
     descriptor_set: vk::DescriptorSet,
     ubo_buffer: vk::Buffer,
     instance_buffer: vk::Buffer,
     instance_size: vk::DeviceSize,
+    joint_palette_buffer: vk::Buffer,
+    joint_palette_slot_size: vk::DeviceSize,
     shadow_view: vk::ImageView,
     depth_sampler: vk::Sampler,
 ) {
@@ -367,6 +412,10 @@ fn update_scene_set(
         .sampler(depth_sampler)
         .image_view(shadow_view)
         .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+    let palette_info = [vk::DescriptorBufferInfo::default()
+        .buffer(joint_palette_buffer)
+        .offset(0)
+        .range(joint_palette_slot_size.max(1))];
     let writes = [
         vk::WriteDescriptorSet::default()
             .dst_set(descriptor_set)
@@ -386,6 +435,12 @@ fn update_scene_set(
             .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
             .descriptor_count(1)
             .image_info(std::slice::from_ref(&image_info[0])),
+        vk::WriteDescriptorSet::default()
+            .dst_set(descriptor_set)
+            .dst_binding(3)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER_DYNAMIC)
+            .descriptor_count(1)
+            .buffer_info(std::slice::from_ref(&palette_info[0])),
     ];
     unsafe {
         device.update_descriptor_sets(&writes, &[]);
@@ -427,6 +482,14 @@ pub struct Renderer {
     mesh_key_ids: HashMap<usize, String>,
     mesh_groups: HashMap<String, Vec<usize>>,
     mesh_bounds: HashMap<String, Aabb>,
+    /// Conservative skinned culling radius (mesh-local) per mesh id.
+    mesh_skinned_reach: Vec<Option<f32>>,
+    /// Skeleton + clips for glTF skinned meshes, aligned with `meshes`.
+    mesh_rigs: Vec<Option<SkinnedRigData>>,
+    /// CPU-side joint palettes per user slot (padded to MAX_JOINTS_PER_SKIN).
+    skin_palettes: Vec<Option<Vec<Mat4>>>,
+    skin_slot_stride: usize,
+    skin_warning_emitted: bool,
     hud: Hud,
     debug_draw: DebugDraw,
     hud_font: GpuTexture,
@@ -512,10 +575,19 @@ impl Renderer {
                     descriptor_count: 64,
                 },
                 vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::STORAGE_BUFFER_DYNAMIC,
+                    descriptor_count: 16,
+                },
+                vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
                     descriptor_count: 2048,
                 },
             ];
+            let palette_alignment = context
+                .limits
+                .min_storage_buffer_offset_alignment
+                .max(1) as usize;
+            let skin_slot_stride = align_up(MAX_JOINTS_PER_SKIN * 64, palette_alignment);
             let descriptor_pool = device
                 .create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
@@ -724,6 +796,8 @@ impl Renderer {
             ];
             let mut meshes = Vec::with_capacity(4);
             let mut mesh_materials = Vec::with_capacity(4);
+            let mut mesh_skinned_reach: Vec<Option<f32>> = Vec::with_capacity(4);
+            let mut mesh_rigs: Vec<Option<SkinnedRigData>> = Vec::with_capacity(4);
             for (index, data) in builtin_meshes.iter().enumerate() {
                 let gpu_mesh = GpuMesh::from_data(
                     device,
@@ -737,6 +811,8 @@ impl Renderer {
                 .expect("Failed to upload builtin mesh");
                 meshes.push(gpu_mesh);
                 mesh_materials.push(if index == PLANE_MESH { 1 } else { 0 });
+                mesh_skinned_reach.push(None);
+                mesh_rigs.push(None);
             }
 
             let mut mesh_keys = HashMap::new();
@@ -855,12 +931,30 @@ impl Renderer {
                     (instance_capacity * std::mem::size_of::<InstanceData>()) as vk::DeviceSize,
                     vk::BufferUsageFlags::STORAGE_BUFFER,
                 );
+                let joint_palette_buffer = GpuBuffer::new_mapped(
+                    device,
+                    instance,
+                    physical_device,
+                    (TOTAL_SKIN_SLOTS * skin_slot_stride) as vk::DeviceSize,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                );
+                {
+                    // Initialize every slot with identity matrices so unset
+                    // slots never collapse a mesh to zero.
+                    let identity = identity_palette_bytes();
+                    for palette_slot in 0..TOTAL_SKIN_SLOTS {
+                        joint_palette_buffer
+                            .write_at(palette_slot * skin_slot_stride, &identity);
+                    }
+                }
                 update_scene_set(
                     device,
                     scene_set,
                     scene_ubo.buffer,
                     instance_buffer.buffer,
                     instance_buffer.size,
+                    joint_palette_buffer.buffer,
+                    skin_slot_stride as vk::DeviceSize,
                     shadow_targets[slot].view,
                     depth_sampler,
                 );
@@ -891,6 +985,7 @@ impl Renderer {
                     scene_set,
                     instance_buffer,
                     instance_capacity,
+                    joint_palette_buffer,
                     hud_vertex_buffer,
                     debug_vertex_buffer,
                 });
@@ -944,6 +1039,11 @@ impl Renderer {
                 mesh_key_ids,
                 mesh_groups,
                 mesh_bounds,
+                mesh_skinned_reach,
+                mesh_rigs,
+                skin_palettes: vec![None; MAX_SKIN_SLOTS],
+                skin_slot_stride,
+                skin_warning_emitted: false,
                 hud: Hud::new(),
                 debug_draw: DebugDraw::new(),
                 hud_font,
@@ -1087,8 +1187,26 @@ impl Renderer {
 
         let bounds = asset.bounds;
         let mesh_count = asset.meshes.len();
-        let total_vertices: usize = asset.meshes.iter().map(|m| m.mesh.vertices.len()).sum();
-        let total_indices: usize = asset.meshes.iter().map(|m| m.mesh.indices.len()).sum();
+        let total_vertices: usize = asset
+            .meshes
+            .iter()
+            .map(|m| {
+                m.skinned
+                    .as_ref()
+                    .map(|skin| skin.mesh.vertices.len())
+                    .unwrap_or(m.mesh.vertices.len())
+            })
+            .sum();
+        let total_indices: usize = asset
+            .meshes
+            .iter()
+            .map(|m| {
+                m.skinned
+                    .as_ref()
+                    .map(|skin| skin.mesh.indices.len())
+                    .unwrap_or(m.mesh.indices.len())
+            })
+            .sum();
         let mut mesh_ids = Vec::with_capacity(mesh_count);
 
         unsafe {
@@ -1097,15 +1215,46 @@ impl Renderer {
                 let material_index = self.materials.len();
                 self.materials.push(material);
                 let mesh_index = self.meshes.len();
-                let gpu_mesh = match GpuMesh::from_data(
-                    &self.context.device,
-                    &self.context.instance,
-                    self.context.physical_device,
-                    self.context.queue,
-                    self.command_pool,
-                    &mut self.staging,
-                    &loaded.mesh,
-                ) {
+                let (uploaded, skin_reach, rig_data) = if let Some(skinned) = loaded.skinned {
+                    let reach = if skinned.skin_radius.is_finite() && skinned.skin_radius > 0.0 {
+                        Some(skinned.skin_radius)
+                    } else {
+                        None
+                    };
+                    let rig_data = SkinnedRigData {
+                        skeleton: skinned.skeleton,
+                        clips: skinned.clips,
+                        skin_radius: skinned.skin_radius,
+                    };
+                    (
+                        GpuMesh::from_skinned_data(
+                            &self.context.device,
+                            &self.context.instance,
+                            self.context.physical_device,
+                            self.context.queue,
+                            self.command_pool,
+                            &mut self.staging,
+                            &skinned.mesh,
+                        ),
+                        reach,
+                        Some(rig_data),
+                    )
+                } else {
+                    (
+                        GpuMesh::from_data(
+                            &self.context.device,
+                            &self.context.instance,
+                            self.context.physical_device,
+                            self.context.queue,
+                            self.command_pool,
+                            &mut self.staging,
+                            &loaded.mesh,
+                        ),
+                        None,
+                        None,
+                    )
+                };
+                let gpu_mesh = match uploaded {
                     Ok(mesh) => mesh,
                     Err(err) => {
                         eprintln!("Warning: failed to upload mesh {:?}: {err}", loaded.name);
@@ -1114,6 +1263,8 @@ impl Renderer {
                 };
                 self.meshes.push(gpu_mesh);
                 self.mesh_materials.push(material_index);
+                self.mesh_skinned_reach.push(skin_reach);
+                self.mesh_rigs.push(rig_data);
                 mesh_ids.push(mesh_index);
             }
         }
@@ -1159,6 +1310,73 @@ impl Renderer {
             return None;
         }
         self.load_model(mesh_key).ok()
+    }
+
+    /// Upload a skinned mesh with the default material and return its mesh id.
+    /// `skin_radius` is the conservative mesh-local culling radius covering
+    /// animated limbs (finite values `<= 0` fall back to bind-pose AABB culling).
+    pub fn register_skinned_mesh(
+        &mut self,
+        data: &SkinnedMeshData,
+        skin_radius: f32,
+    ) -> Result<usize, String> {
+        if data.vertices.is_empty() || data.indices.len() < 3 {
+            return Err("skinned mesh has no triangles".to_string());
+        }
+        unsafe {
+            let gpu_mesh = GpuMesh::from_skinned_data(
+                &self.context.device,
+                &self.context.instance,
+                self.context.physical_device,
+                self.context.queue,
+                self.command_pool,
+                &mut self.staging,
+                data,
+            )?;
+            let mesh_id = self.meshes.len();
+            self.meshes.push(gpu_mesh);
+            self.mesh_materials.push(0);
+            let reach = if skin_radius.is_finite() && skin_radius > 0.0 {
+                Some(skin_radius)
+            } else {
+                None
+            };
+            self.mesh_skinned_reach.push(reach);
+            self.mesh_rigs.push(None);
+            Ok(mesh_id)
+        }
+    }
+
+    /// Skeleton + clips parsed from a glTF skinned mesh, if the mesh has a rig.
+    #[allow(dead_code)] // Public skinned-model metadata API reserved for games.
+    pub fn mesh_rig(&self, mesh_id: usize) -> Option<&SkinnedRigData> {
+        self.mesh_rigs.get(mesh_id).and_then(|rig| rig.as_ref())
+    }
+
+    /// Copy a joint palette (mesh-local `global_joint * inverse_bind`
+    /// matrices) into a user slot. Slots outside `0..MAX_SKIN_SLOTS` log one
+    /// throttled warning and are ignored. Palettes are padded/truncated to
+    /// `MAX_JOINTS_PER_SKIN` and non-finite matrices become identity.
+    pub fn update_skin_palette(&mut self, slot: usize, joint_matrices: &[Mat4]) {
+        if slot >= MAX_SKIN_SLOTS {
+            if !self.skin_warning_emitted {
+                eprintln!(
+                    "Warning: skin palette slot {slot} is out of range (max {}); ignoring.",
+                    MAX_SKIN_SLOTS
+                );
+                self.skin_warning_emitted = true;
+            }
+            return;
+        }
+        let mut palette = vec![Mat4::IDENTITY; MAX_JOINTS_PER_SKIN];
+        for (index, matrix) in joint_matrices.iter().take(MAX_JOINTS_PER_SKIN).enumerate() {
+            palette[index] = if matrix.is_finite() {
+                *matrix
+            } else {
+                Mat4::IDENTITY
+            };
+        }
+        self.skin_palettes[slot] = Some(palette);
     }
 
     pub fn look(&mut self, dx: f32, dy: f32) {
@@ -1465,6 +1683,8 @@ impl Renderer {
                     frame.scene_ubo.buffer,
                     frame.instance_buffer.buffer,
                     frame.instance_buffer.size,
+                    frame.joint_palette_buffer.buffer,
+                    self.skin_slot_stride as vk::DeviceSize,
                     self.shadow_targets[parity].view,
                     self.depth_sampler,
                 );
@@ -1496,6 +1716,8 @@ impl Renderer {
                 frame.scene_ubo.buffer,
                 frame.instance_buffer.buffer,
                 frame.instance_buffer.size,
+                frame.joint_palette_buffer.buffer,
+                self.skin_slot_stride as vk::DeviceSize,
                 self.shadow_targets[parity].view,
                 self.depth_sampler,
             );
@@ -1692,7 +1914,7 @@ impl Renderer {
         let mut culled: u32 = 0;
         let mut opaque_items: Vec<DrawItem> = Vec::new();
         let mut blend_items: Vec<(DrawItem, f32)> = Vec::new();
-        let mut shadow_items: Vec<(bool, usize, Mat4, [f32; 4])> = Vec::new();
+        let mut shadow_items: Vec<ShadowItem> = Vec::new();
 
         let collect_item = |entity_mesh: usize,
                             model: Mat4,
@@ -1701,18 +1923,27 @@ impl Renderer {
                             surface_override: [f32; 4],
                             emissive_override: [f32; 4],
                             material_index: usize,
+                            skin_slot_request: Option<usize>,
                             materials: &[Material],
                             meshes: &[GpuMesh],
                             culled: &mut u32,
                             opaque: &mut Vec<DrawItem>,
                             blend: &mut Vec<(DrawItem, f32)>,
-                            shadow_items: &mut Vec<(bool, usize, Mat4, [f32; 4])>| {
+                            shadow_items: &mut Vec<ShadowItem>| {
             let Some(material) = materials.get(material_index) else {
                 return;
             };
-            if entity_mesh >= meshes.len() {
+            let Some(mesh) = meshes.get(entity_mesh) else {
                 return;
-            }
+            };
+            let skin_slot = if mesh.skinned_vertex_buffer.is_some() {
+                Some(match skin_slot_request {
+                    Some(slot) if slot < MAX_SKIN_SLOTS => slot,
+                    _ => SKIN_IDENTITY_SLOT,
+                })
+            } else {
+                None
+            };
             let in_view = frustum.intersects_aabb(&world_aabb);
             let distance_sq = eye.distance_squared(model.w_axis.truncate());
             if !in_view {
@@ -1721,7 +1952,13 @@ impl Renderer {
             if !material.blend
                 && frustum.intersects_padded_aabb(&world_aabb, SHADOW_CASTER_PADDING)
             {
-                shadow_items.push((material.double_sided, entity_mesh, model, tint));
+                shadow_items.push(ShadowItem {
+                    double_sided: material.double_sided,
+                    mesh_id: entity_mesh,
+                    model,
+                    tint,
+                    skin_slot,
+                });
             }
             if !in_view {
                 return;
@@ -1733,6 +1970,7 @@ impl Renderer {
                 tint,
                 surface_override,
                 emissive_override,
+                skin_slot,
             };
             if material.blend {
                 blend.push((item, distance_sq));
@@ -1759,7 +1997,21 @@ impl Renderer {
             let (aabb_min, aabb_max) = entity
                 .transform
                 .transform_bounds(mesh.local_bounds.min, mesh.local_bounds.max);
-            let world_aabb = Aabb::from_min_max(aabb_min, aabb_max);
+            let mut world_aabb = Aabb::from_min_max(aabb_min, aabb_max);
+            // Skinned meshes can swing limbs outside their bind bounds: use a
+            // conservative sphere around the model origin padded by skeleton reach.
+            if let Some(reach) = self
+                .mesh_skinned_reach
+                .get(entity.mesh_id)
+                .and_then(|value| *value)
+            {
+                let center = model.transform_point3(Vec3::ZERO);
+                let scale = entity.transform.scale.abs().max_element();
+                let radius = reach * scale;
+                if radius.is_finite() && radius > 0.0 {
+                    world_aabb = Aabb::from_center_half_extents(center, Vec3::splat(radius));
+                }
+            }
             let (surface_override, emissive_override) =
                 material_override_columns(entity.material_override);
             collect_item(
@@ -1770,6 +2022,7 @@ impl Renderer {
                 surface_override,
                 emissive_override,
                 material_index,
+                entity.skin_slot,
                 &self.materials,
                 &self.meshes,
                 &mut culled,
@@ -1823,6 +2076,7 @@ impl Renderer {
                     [-1.0, -1.0, 0.0, 0.0],
                     [0.0; 4],
                     0,
+                    None,
                     &self.materials,
                     &self.meshes,
                     &mut culled,
@@ -1833,13 +2087,17 @@ impl Renderer {
             }
         }
 
-        // Opaque sort by (pipeline, material, mesh). Blend stays back-to-front.
+        // Opaque sort by (static/skinned, pipeline, material, mesh). Blend
+        // stays back-to-front.
         opaque_items.sort_by_key(|item| {
             let material = &self.materials[item.material_index];
-            draw_sort_key(
-                (false, material.mask, material.double_sided),
-                item.material_index,
-                item.mesh_id,
+            (
+                item.skin_slot.is_some(),
+                draw_sort_key(
+                    (false, material.mask, material.double_sided),
+                    item.material_index,
+                    item.mesh_id,
+                ),
             )
         });
         blend_items.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -1875,6 +2133,7 @@ impl Renderer {
                     if last.pipeline_key == pipeline_key
                         && last.material_index == item.material_index
                         && last.mesh_id == item.mesh_id
+                        && last.skin_slot == item.skin_slot
                     {
                         last.count += 1;
                         return;
@@ -1887,6 +2146,7 @@ impl Renderer {
                     base_instance,
                     count: 1,
                     push: push_for(&self.materials, item.material_index),
+                    skin_slot: item.skin_slot,
                 });
             };
             for item in opaque_items {
@@ -1903,29 +2163,40 @@ impl Renderer {
         }
         let main_instance_count = main_instances.len() as u32;
 
-        // Shadow casters sorted so identical mesh/pipeline share one draw.
-        shadow_items.sort_by_key(|(double_sided, mesh_id, _, _)| (*double_sided, *mesh_id));
+        // Shadow casters sorted so identical mesh/pipeline/slot share one draw.
+        shadow_items.sort_by_key(|item| {
+            (
+                item.skin_slot.is_some(),
+                item.double_sided,
+                item.mesh_id,
+                item.skin_slot.unwrap_or(0),
+            )
+        });
         let mut shadow_instances: Vec<InstanceData> = Vec::new();
         let mut shadow_batches: Vec<ShadowBatch> = Vec::new();
-        for (double_sided, mesh_id, model, tint) in shadow_items {
+        for item in shadow_items {
             let local = shadow_instances.len() as u32;
             shadow_instances.push(InstanceData {
-                model,
-                tint,
+                model: item.model,
+                tint: item.tint,
                 surface_override: [-1.0, -1.0, 0.0, 0.0],
                 emissive_override: [0.0; 4],
             });
             if let Some(last) = shadow_batches.last_mut() {
-                if last.double_sided == double_sided && last.mesh_id == mesh_id {
+                if last.double_sided == item.double_sided
+                    && last.mesh_id == item.mesh_id
+                    && last.skin_slot == item.skin_slot
+                {
                     last.count += 1;
                     continue;
                 }
             }
             shadow_batches.push(ShadowBatch {
-                double_sided,
-                mesh_id,
+                double_sided: item.double_sided,
+                mesh_id: item.mesh_id,
                 base_instance: main_instance_count + local,
                 count: 1,
+                skin_slot: item.skin_slot,
             });
         }
         if shadow_enabled {
@@ -2025,6 +2296,27 @@ impl Renderer {
                 all.extend_from_slice(main_bytes);
                 all.extend_from_slice(shadow_bytes);
                 frame.instance_buffer.write(&all);
+            }
+        }
+        {
+            // Upload the reserved identity fallback slot and every bound user
+            // skin palette. Slice starts are aligned by `skin_slot_stride`.
+            let frame = &self.frames[parity];
+            let stride = self.skin_slot_stride;
+            let identity = identity_palette_bytes();
+            frame
+                .joint_palette_buffer
+                .write_at(SKIN_IDENTITY_SLOT * stride, &identity);
+            for (slot, palette) in self.skin_palettes.iter().enumerate() {
+                if let Some(palette) = palette {
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            palette.as_ptr() as *const u8,
+                            palette.len() * std::mem::size_of::<Mat4>(),
+                        )
+                    };
+                    frame.joint_palette_buffer.write_at(slot * stride, bytes);
+                }
             }
         }
 
@@ -2149,7 +2441,7 @@ impl Renderer {
                     shadow_layout,
                     0,
                     std::slice::from_ref(&self.frames[parity].scene_set),
-                    &[],
+                    &[0u32],
                 );
                 let shadow_pc = ShadowPushConstants {
                     light_view_proj: shadow_view_proj,
@@ -2165,26 +2457,50 @@ impl Renderer {
                     0,
                     shadow_pc_bytes,
                 );
-                let mut last_shadow_pipeline: Option<bool> = None;
+                let mut last_shadow_pipeline: Option<(bool, bool)> = None;
                 let mut last_shadow_mesh: Option<usize> = None;
+                let mut last_shadow_offset: u32 = 0;
                 for batch in &shadow_batches {
                     let Some(mesh) = self.meshes.get(batch.mesh_id) else {
                         continue;
                     };
-                    if last_shadow_pipeline != Some(batch.double_sided) {
-                        let pipeline = if batch.double_sided {
-                            self.pipeline.shadow_double_sided
-                        } else {
-                            self.pipeline.shadow
+                    let skinned = batch.skin_slot.is_some();
+                    let pipeline_key = (skinned, batch.double_sided);
+                    if last_shadow_pipeline != Some(pipeline_key) {
+                        let pipeline = match pipeline_key {
+                            (false, false) => self.pipeline.shadow,
+                            (false, true) => self.pipeline.shadow_double_sided,
+                            (true, false) => self.pipeline.shadow_skinned,
+                            (true, true) => self.pipeline.shadow_skinned_double_sided,
                         };
                         device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
-                        last_shadow_pipeline = Some(batch.double_sided);
+                        last_shadow_pipeline = Some(pipeline_key);
+                    }
+                    let desired_offset = match batch.skin_slot {
+                        Some(slot) => (slot * self.skin_slot_stride) as u32,
+                        None => 0,
+                    };
+                    if last_shadow_offset != desired_offset {
+                        device.cmd_bind_descriptor_sets(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            shadow_layout,
+                            0,
+                            std::slice::from_ref(&self.frames[parity].scene_set),
+                            &[desired_offset],
+                        );
+                        last_shadow_offset = desired_offset;
                     }
                     if last_shadow_mesh != Some(batch.mesh_id) {
+                        let vertex_buffer = if let Some(buffer) = &mesh.skinned_vertex_buffer {
+                            buffer.buffer
+                        } else {
+                            mesh.vertex_buffer.buffer
+                        };
                         device.cmd_bind_vertex_buffers(
                             cmd,
                             0,
-                            std::slice::from_ref(&mesh.vertex_buffer.buffer),
+                            std::slice::from_ref(&vertex_buffer),
                             &[0],
                         );
                         device.cmd_bind_index_buffer(
@@ -2305,7 +2621,7 @@ impl Renderer {
                 self.pipeline.sky_layout,
                 0,
                 std::slice::from_ref(&self.frames[parity].scene_set),
-                &[],
+                &[0u32],
             );
             device.cmd_draw(cmd, 3, 1, 0, 0);
             draw_calls += 1;
@@ -2317,23 +2633,50 @@ impl Renderer {
                 scene_layout,
                 0,
                 std::slice::from_ref(&self.frames[parity].scene_set),
-                &[],
+                &[0u32],
             );
 
-            let mut last_pipeline: Option<(bool, bool, bool)> = None;
+            let mut last_pipeline: Option<(bool, bool, bool, bool)> = None;
             let mut last_material: Option<usize> = None;
             let mut last_mesh: Option<usize> = None;
+            let mut current_scene_offset: u32 = 0;
             for batch in &main_batches {
                 let Some(mesh) = self.meshes.get(batch.mesh_id) else {
                     continue;
                 };
-                if last_pipeline != Some(batch.pipeline_key) {
+                let skinned = batch.skin_slot.is_some();
+                let pipeline_key = (
+                    skinned,
+                    batch.pipeline_key.0,
+                    batch.pipeline_key.1,
+                    batch.pipeline_key.2,
+                );
+                if last_pipeline != Some(pipeline_key) {
                     let (blend, mask, double_sided) = batch.pipeline_key;
-                    let pipeline = self
-                        .pipeline
-                        .standard_pipeline(blend, mask, double_sided);
+                    let pipeline = if skinned {
+                        self.pipeline
+                            .standard_skinned_pipeline(blend, mask, double_sided)
+                    } else {
+                        self.pipeline
+                            .standard_pipeline(blend, mask, double_sided)
+                    };
                     device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
-                    last_pipeline = Some(batch.pipeline_key);
+                    last_pipeline = Some(pipeline_key);
+                }
+                let desired_offset = match batch.skin_slot {
+                    Some(slot) => (slot * self.skin_slot_stride) as u32,
+                    None => 0,
+                };
+                if current_scene_offset != desired_offset {
+                    device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        scene_layout,
+                        0,
+                        std::slice::from_ref(&self.frames[parity].scene_set),
+                        &[desired_offset],
+                    );
+                    current_scene_offset = desired_offset;
                 }
                 if last_material != Some(batch.material_index) {
                     if let Some(material) = self.materials.get(batch.material_index) {
@@ -2349,10 +2692,15 @@ impl Renderer {
                     }
                 }
                 if last_mesh != Some(batch.mesh_id) {
+                    let vertex_buffer = if let Some(buffer) = &mesh.skinned_vertex_buffer {
+                        buffer.buffer
+                    } else {
+                        mesh.vertex_buffer.buffer
+                    };
                     device.cmd_bind_vertex_buffers(
                         cmd,
                         0,
-                        std::slice::from_ref(&mesh.vertex_buffer.buffer),
+                        std::slice::from_ref(&vertex_buffer),
                         &[0],
                     );
                     device.cmd_bind_index_buffer(
@@ -2772,6 +3120,7 @@ impl Drop for Renderer {
                 device.destroy_fence(frame.in_flight, None);
                 frame.scene_ubo.destroy(device);
                 frame.instance_buffer.destroy(device);
+                frame.joint_palette_buffer.destroy(device);
                 frame.hud_vertex_buffer.destroy(device);
                 frame.debug_vertex_buffer.destroy(device);
             }
@@ -2798,6 +3147,18 @@ mod tests {
 
     #[test]
     fn gpu_struct_sizes_match_shader_layout() {
+        use crate::renderer::buffers::SkinnedVertex;
+        assert_eq!(std::mem::size_of::<SkinnedVertex>(), 76);
+        assert_eq!(std::mem::offset_of!(SkinnedVertex, pos), 0);
+        assert_eq!(std::mem::offset_of!(SkinnedVertex, joints), 44);
+        assert_eq!(std::mem::offset_of!(SkinnedVertex, weights), 60);
+        assert_eq!(std::mem::size_of::<Mat4>(), 64);
+        assert_eq!(MAX_JOINTS_PER_SKIN * 64, 8192);
+        assert_eq!(identity_palette_bytes().len(), MAX_JOINTS_PER_SKIN * 64);
+        assert_eq!(align_up(100, 64), 128);
+        assert_eq!(align_up(8192, 256), 8192);
+        assert_eq!(align_up(8192, 300), 8400);
+        assert_eq!(align_up(0, 16), 0);
         assert_eq!(std::mem::size_of::<PushConstants>(), 64);
         assert_eq!(std::mem::size_of::<InstanceData>(), 112);
         assert_eq!(MAX_POINT_LIGHTS, 8);

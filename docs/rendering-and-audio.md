@@ -81,7 +81,35 @@ specular in `standard.frag`, PBR with metallic/roughness/normal/emissive/
 occlusion maps and unlit support, HDR target (linear filtering reported for
 bloom), bloom chain, ACES tone mapping with inline FXAA in `post.frag`, then
 `DebugDraw` and HUD on the swapchain pass. Opaque draws sort by
-(pipeline, material, mesh); alpha-blend draws sort back-to-front.
+(static/skinned, pipeline, material, mesh); alpha-blend draws sort
+back-to-front.
+
+## Skeletal skinning path
+
+Static/instanced meshes keep the lean `Vertex` layout, device-local buffers,
+instancing and `standard`/`shadow` pipelines; no skinning branch is present in
+`standard.vert`. Skinned meshes use a dedicated `SkinnedVertex` layout, the
+`standard_skinned` (8 material variants) and `shadow_skinned`/
+`shadow_skinned_double_sided` pipelines, and a per-frame host-visible joint
+palette SSBO. `MAX_SKIN_SLOTS = 32` user slots plus one reserved identity slot
+handle unbound/fallback skinned draws (`renderer::MAX_SKIN_SLOTS`).
+
+Game API:
+
+```rust
+pub fn register_skinned_mesh(&mut self, data: &SkinnedMeshData, skin_radius: f32) -> Result<usize, String>
+pub fn update_skin_palette(&mut self, slot: usize, joint_matrices: &[Mat4])
+pub fn mesh_rig(&self, mesh_id: usize) -> Option<&SkinnedRigData>
+```
+
+Typical use: register or load a skinned mesh, spawn an `Entity` with
+`.with_skin_slot(slot)`, and each frame call
+`renderer.update_skin_palette(slot, animator.joint_matrices())`. Skinned draws
+are batched by `(skinned, pipeline, material, mesh, slot)` in both the shadow
+and HDR passes; the palette slot is selected with a dynamic SSBO offset aligned
+to `min_storage_buffer_offset_alignment`. Frustum and shadow-caster culling for
+skinned entities uses a conservative sphere padded by `skin_radius` (from the
+skeleton reach) so swinging limbs never pop out of view.
 
 ## Particles
 
@@ -187,10 +215,14 @@ pub fn wire_sphere(&mut self, center: Vec3, radius: f32, color: [f32; 4])
 pub fn wire_capsule(&mut self, center: Vec3, half_height: f32, radius: f32, rotation: Quat, color: [f32; 4])
 pub fn wire_ray(&mut self, origin: Vec3, direction: Vec3, length: f32, color: [f32; 4])
 pub fn draw_physics_world(&mut self, world: &World, physics: &PhysicsWorld)
+pub fn draw_skeleton(&mut self, animator: &Animator, model: Mat4, color: [f32; 4])
 ```
 
 `draw_physics_world` draws every collider registered in Jolt, using the colors
-above and rotation/scale-aware wires. The renderer uploads and draws once per
+above and rotation/scale-aware wires. `draw_skeleton` draws parent->child bone
+lines plus a tiny three-axis cross at every joint, transformed by the entity
+`model` matrix (enable the demo's `F3` DebugDraw with `F6` skinned figure ON).
+The renderer uploads and draws once per
 frame in the swapchain pass after post and before HUD: `LINE_LIST`, depth test
 off, alpha blending on, `line_width = 1.0` (no `wideLines` dependency). When
 empty, it uploads and draws nothing. Overflow drops extra lines and sets

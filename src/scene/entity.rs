@@ -147,6 +147,9 @@ pub struct Entity {
     pub restitution: f32,
     pub lifetime: Option<f32>,
     pub material_override: Option<MaterialOverride>,
+    /// Optional renderer skin palette slot for skinned meshes; `None` keeps
+    /// the static instanced path.
+    pub skin_slot: Option<usize>,
 }
 
 impl Entity {
@@ -166,6 +169,7 @@ impl Entity {
             restitution: default_restitution(),
             lifetime: None,
             material_override: None,
+            skin_slot: None,
         }
     }
 
@@ -223,6 +227,11 @@ impl Entity {
         self.material_override = Some(material_override);
         self
     }
+
+    pub fn with_skin_slot(mut self, slot: usize) -> Self {
+        self.skin_slot = Some(slot);
+        self
+    }
 }
 
 /// Serializable entity record used by [`crate::scene::world::SceneData`].
@@ -256,6 +265,9 @@ pub struct EntityData {
     /// Optional per-entity PBR overrides; old scenes omit it.
     #[serde(default)]
     pub material_override: Option<MaterialOverride>,
+    /// Optional skin palette slot; old scenes omit it.
+    #[serde(default)]
+    pub skin_slot: Option<usize>,
     /// Legacy integer mesh id accepted when reading older scene files.
     #[serde(rename = "mesh_id", default, skip_serializing)]
     pub legacy_mesh_id: Option<usize>,
@@ -277,6 +289,7 @@ impl EntityData {
             restitution: entity.restitution,
             lifetime: entity.lifetime,
             material_override: entity.material_override,
+            skin_slot: entity.skin_slot,
             legacy_mesh_id: None,
         }
     }

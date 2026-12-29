@@ -8,7 +8,11 @@
   an error; the script does not run from `build.rs`.
 - Descriptor sets stay in the `0..=3` range; current shaders use sets `0` and
   `1`. Set 0 carries per-frame scene/particle/post/hud data; set 1 carries
-  material maps and the particle scene depth image.
+  material maps and the particle scene depth image. Set 0 binding `3` is a
+  `STORAGE_BUFFER_DYNAMIC` (vertex stage) joint palette for skinned vertex
+  shaders; binding range is one slot (`128 * 64 = 8192` bytes raw) and the
+  dynamic offset is `slot * align_up(8192, min_storage_buffer_offset_alignment)`.
+  All `scene_set_layout` binds pass one dynamic offset (`0` for static/sky).
 - Push constants are at most 128 bytes and 16-byte aligned. Current max is 64
   bytes. Sizes: standard 64, shadow 64, post 32, HUD 8, debug line 64
   (`BloomPushConstants` declares 16 bytes but the bloom layout range is 32).
@@ -22,9 +26,20 @@
   only for `mask` materials. Opaque pipelines compile `ALPHA_MASK = 0`.
 - Standard shader pipeline variants: 8 material pipelines from
   `(blend, mask, double_sided)` (`standard_pipeline(blend, mask, double_sided)`),
-  plus shadow, shadow double-sided, sky, particle draw, post, bloom
+  plus 8 skinned variants (`standard_skinned_pipeline(blend, mask,
+  double_sided)` using `standard_skinned.vert` + `standard.frag`),
+  shadow, shadow double-sided, `shadow_skinned`,
+  `shadow_skinned_double_sided`, sky, particle draw, post, bloom
   downsample/upsample, HUD and debug line. Compute: particle sim and finalize.
-- File list: `standard.vert/.frag`, `shadow.vert/.frag`, `sky.vert/.frag`,
+- Skinned vertex shaders do linear blend skinning
+  (`skin = sum(w_i * palette[joint_i])`), transform position by
+  `model * skin`, and transform normals with the guarded inverse-transpose of
+  the upper 3x3 of `model * skin`. `standard_skinned.vert` emits the same
+  outputs as `standard.vert`, including `flat` `surface_override`
+  (location 5) and `emissive_override` (location 6) so `MaterialOverride` works
+  on skinned meshes and `standard.frag` is reused unchanged.
+- File list: `standard.vert/.frag`, `standard_skinned.vert`,
+  `shadow.vert/.frag`, `shadow_skinned.vert`, `sky.vert/.frag`,
   `particle.vert/.frag`, `particle_sim.comp`, `particle_finalize.comp`,
   `fullscreen.vert`, `bloom_downsample.frag`, `bloom_upsample.frag`,
   `post.frag`, `hud.vert/.frag`, `debug_line.vert/.frag`.
@@ -34,6 +49,7 @@
 | Struct | Size (bytes) | Where |
 |--------|--------------|-------|
 | `Vertex` | 44 | `renderer/buffers.rs` (`pos/color/normal` f32x3 + `uv` f32x2) |
+| `SkinnedVertex` | 76 | `renderer/buffers.rs` (`Vertex` fields + `joints` u32x4 at 44 + `weights` f32x4 at 60) |
 | `InstanceData` | 112 | `renderer/mod.rs` (`model` 64, `tint` 16, `surface_override` 16, `emissive_override` 16) |
 | `PushConstants` | 64 | `renderer/mod.rs` (vertex + fragment) |
 | `ShadowPushConstants` | 64 | `renderer/mod.rs` (vertex) |
@@ -54,7 +70,17 @@ Pipeline push-constant range constants (`renderer/pipeline.rs`):
 `PointLightUniform`s; extra point lights are serialized but not rendered.
 `renderer::MAX_POINT_LIGHTS = 8` is the public constant matching the shaders'.
 
-`InstanceData` layout (`std430` in `standard.vert` and `shadow.vert`): `mat4
+Joint palette layout: per-slot `mat4 joint_matrices[128]` (`std430`, mat4
+stride/alignment 16/64); raw slot size `MAX_JOINTS_PER_SKIN * 64 = 8192` bytes
+(`MAX_JOINTS_PER_SKIN = 128`). Per-frame palette buffer holds
+`MAX_SKIN_SLOTS + 1 = 33` slots (32 user + 1 identity fallback), each at an
+`align_up(8192, min_storage_buffer_offset_alignment)` stride. Skinned vertex
+attributes: locations `0..3` match static `Vertex`; location `4` is
+`R32G32B32A32_UINT` joints, location `5` is `R32G32B32A32_SFLOAT` weights.
+`MAX_FRAMES_IN_FLIGHT = 2` gives one palette buffer per parity slot.
+
+`InstanceData` layout (`std430` in `standard.vert`, `standard_skinned.vert`,
+`shadow.vert`, `shadow_skinned.vert`): `mat4
 model`, `vec4 tint`, `vec4 surface_override` (`x` metallic override, `y`
 roughness override, negative keeps the material value; `z` emissive override
 flag; `w` unused), `vec4 emissive_override` (linear HDR rgb). `standard.vert`
@@ -146,8 +172,11 @@ build manifest directory for assets and shaders.
 
 - Linux/Wayland only; there is no X11 fallback.
 - Loose files on disk; no asset packing or embedding layer yet.
-- No skeletal animation/skinning; the glTF loader keeps node transforms,
-  static mesh primitives and materials.
+- Skeletal animation supports up to `MAX_JOINTS_PER_SKIN = 128` joints per
+  skin, 32 user skin palette slots + 1 identity slot, and one influence set
+  (`JOINTS_0`/`WEIGHTS_0`, 4 weights per vertex). Morph targets, IK, state
+  machines, root motion helpers and multi-set (`JOINTS_1`) skinning are not
+  implemented. Skins above the joint cap are clamped with a warning.
 - The repository ships no audio files (`assets/` currently has the book model
   only). Audio calls for missing files warn and return `false`; real playback
   needs user-supplied files in `assets/audio/`.

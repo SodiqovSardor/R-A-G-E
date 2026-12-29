@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use ash::{Device, vk};
 
 use crate::core::read_shader_bytes;
-use crate::renderer::buffers::Vertex;
+use crate::renderer::buffers::{SkinnedVertex, Vertex};
 use crate::renderer::debug_draw::DebugVertex;
 use crate::renderer::hud::HudVertex;
 
@@ -139,8 +139,12 @@ pub struct Pipeline {
     pub particle_layout: vk::PipelineLayout,
     /// Indexed by `(blend as usize) | ((mask as usize) << 1) | ((double_sided as usize) << 2)`.
     pub standard: [vk::Pipeline; 8],
+    /// Skinned variants (same fragment shader, dedicated skinned vertex layout).
+    pub standard_skinned: [vk::Pipeline; 8],
     pub shadow: vk::Pipeline,
     pub shadow_double_sided: vk::Pipeline,
+    pub shadow_skinned: vk::Pipeline,
+    pub shadow_skinned_double_sided: vk::Pipeline,
     pub sky: vk::Pipeline,
     pub particle_compute: vk::Pipeline,
     pub particle_finalize: vk::Pipeline,
@@ -163,6 +167,16 @@ impl Pipeline {
     pub fn standard_pipeline(&self, blend: bool, mask: bool, double_sided: bool) -> vk::Pipeline {
         let index = (blend as usize) | ((mask as usize) << 1) | ((double_sided as usize) << 2);
         self.standard[index]
+    }
+
+    pub fn standard_skinned_pipeline(
+        &self,
+        blend: bool,
+        mask: bool,
+        double_sided: bool,
+    ) -> vk::Pipeline {
+        let index = (blend as usize) | ((mask as usize) << 1) | ((double_sided as usize) << 2);
+        self.standard_skinned[index]
     }
 
     pub unsafe fn new(
@@ -212,6 +226,14 @@ impl Pipeline {
                     .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                     .descriptor_count(1)
                     .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                // Dynamic joint palette SSBO for skinned vertex shaders. The
+                // binding range covers one 128-matrix slot; the dynamic offset
+                // (aligned to minStorageBufferOffsetAlignment) selects a slot.
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(3)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER_DYNAMIC)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::VERTEX),
             ]);
             let material_bindings: Vec<_> = (0..5)
                 .map(|binding| {
@@ -368,6 +390,11 @@ impl Pipeline {
             let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
                 .vertex_binding_descriptions(std::slice::from_ref(&binding))
                 .vertex_attribute_descriptions(&attributes);
+            let skinned_binding = SkinnedVertex::binding_description();
+            let skinned_attributes = SkinnedVertex::attribute_descriptions();
+            let skinned_vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+                .vertex_binding_descriptions(std::slice::from_ref(&skinned_binding))
+                .vertex_attribute_descriptions(&skinned_attributes);
             let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
                 .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
             let viewport_state = vk::PipelineViewportStateCreateInfo::default()
@@ -431,18 +458,19 @@ impl Pipeline {
                 .min_depth_bounds(0.0)
                 .max_depth_bounds(1.0);
 
-            let standard_stages = [
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::VERTEX)
-                    .module(standard_vert_module)
-                    .name(c"main"),
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::FRAGMENT)
-                    .module(standard_frag_module)
-                    .name(c"main"),
-            ];
+            let standard_skinned_vert = read_spv("standard_skinned.vert.spv");
+            let standard_skinned_vert_module = device
+                .create_shader_module(
+                    &vk::ShaderModuleCreateInfo::default().code(&standard_skinned_vert),
+                    None,
+                )
+                .unwrap();
 
-            let make_standard = |blend: bool, mask: bool, double_sided: bool| {
+            let make_standard = |vertex_input: &vk::PipelineVertexInputStateCreateInfo,
+                                 vert_module: vk::ShaderModule,
+                                 blend: bool,
+                                 mask: bool,
+                                 double_sided: bool| {
                 let rasterization = vk::PipelineRasterizationStateCreateInfo::default()
                     .polygon_mode(vk::PolygonMode::FILL)
                     .cull_mode(if double_sided {
@@ -464,15 +492,19 @@ impl Pipeline {
                 let specialization = vk::SpecializationInfo::default()
                     .map_entries(&spec_entries)
                     .data(spec_bytes);
+                let vert_stage = vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::VERTEX)
+                    .module(vert_module)
+                    .name(c"main");
                 let frag_stage = vk::PipelineShaderStageCreateInfo::default()
                     .stage(vk::ShaderStageFlags::FRAGMENT)
                     .module(standard_frag_module)
                     .name(c"main")
                     .specialization_info(&specialization);
-                let stages = [standard_stages[0], frag_stage];
+                let stages = [vert_stage, frag_stage];
                 let info = vk::GraphicsPipelineCreateInfo::default()
                     .stages(&stages)
-                    .vertex_input_state(&vertex_input)
+                    .vertex_input_state(vertex_input)
                     .input_assembly_state(&input_assembly)
                     .viewport_state(&viewport_state)
                     .rasterization_state(&rasterization)
@@ -491,17 +523,27 @@ impl Pipeline {
             };
 
             let mut standard = [vk::Pipeline::null(); 8];
+            let mut standard_skinned = [vk::Pipeline::null(); 8];
             for blend in [false, true] {
                 for mask in [false, true] {
                     for double_sided in [false, true] {
                         let index = (blend as usize)
                             | ((mask as usize) << 1)
                             | ((double_sided as usize) << 2);
-                        standard[index] = make_standard(blend, mask, double_sided);
+                        standard[index] =
+                            make_standard(&vertex_input, standard_vert_module, blend, mask, double_sided);
+                        standard_skinned[index] = make_standard(
+                            &skinned_vertex_input,
+                            standard_skinned_vert_module,
+                            blend,
+                            mask,
+                            double_sided,
+                        );
                     }
                 }
             }
             device.destroy_shader_module(standard_vert_module, None);
+            device.destroy_shader_module(standard_skinned_vert_module, None);
             device.destroy_shader_module(standard_frag_module, None);
 
             // Shadow pipelines (depth only, cull-back and double-sided).
@@ -519,16 +561,13 @@ impl Pipeline {
                     None,
                 )
                 .unwrap();
-            let shadow_stages = [
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::VERTEX)
-                    .module(shadow_vert_module)
-                    .name(c"main"),
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::FRAGMENT)
-                    .module(shadow_frag_module)
-                    .name(c"main"),
-            ];
+            let shadow_skinned_vert = read_spv("shadow_skinned.vert.spv");
+            let shadow_skinned_vert_module = device
+                .create_shader_module(
+                    &vk::ShaderModuleCreateInfo::default().code(&shadow_skinned_vert),
+                    None,
+                )
+                .unwrap();
             let depth_shadow = vk::PipelineDepthStencilStateCreateInfo::default()
                 .depth_test_enable(true)
                 .depth_write_enable(true)
@@ -536,7 +575,18 @@ impl Pipeline {
                 .min_depth_bounds(0.0)
                 .max_depth_bounds(1.0);
             let empty_vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
-            let make_shadow = |cull_mode: vk::CullModeFlags| {
+            let make_shadow = |vertex_input: &vk::PipelineVertexInputStateCreateInfo,
+                               vert_module: vk::ShaderModule,
+                               cull_mode: vk::CullModeFlags| {
+                let vert_stage = vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::VERTEX)
+                    .module(vert_module)
+                    .name(c"main");
+                let frag_stage = vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::FRAGMENT)
+                    .module(shadow_frag_module)
+                    .name(c"main");
+                let stages = [vert_stage, frag_stage];
                 let rasterization = vk::PipelineRasterizationStateCreateInfo::default()
                     .polygon_mode(vk::PolygonMode::FILL)
                     .cull_mode(cull_mode)
@@ -547,8 +597,8 @@ impl Pipeline {
                     .depth_bias_clamp(0.0)
                     .depth_bias_slope_factor(1.75);
                 let info = vk::GraphicsPipelineCreateInfo::default()
-                    .stages(&shadow_stages)
-                    .vertex_input_state(&vertex_input)
+                    .stages(&stages)
+                    .vertex_input_state(vertex_input)
                     .input_assembly_state(&input_assembly)
                     .viewport_state(&viewport_state)
                     .rasterization_state(&rasterization)
@@ -563,9 +613,28 @@ impl Pipeline {
                     .create_graphics_pipelines(cache, &[info], None)
                     .unwrap_or_else(|(_, err)| panic!("Failed to create shadow pipeline: {err:?}"))[0]
             };
-            let shadow = make_shadow(vk::CullModeFlags::BACK);
-            let shadow_double_sided = make_shadow(vk::CullModeFlags::NONE);
+            let shadow = make_shadow(
+                &vertex_input,
+                shadow_vert_module,
+                vk::CullModeFlags::BACK,
+            );
+            let shadow_double_sided = make_shadow(
+                &vertex_input,
+                shadow_vert_module,
+                vk::CullModeFlags::NONE,
+            );
+            let shadow_skinned = make_shadow(
+                &skinned_vertex_input,
+                shadow_skinned_vert_module,
+                vk::CullModeFlags::BACK,
+            );
+            let shadow_skinned_double_sided = make_shadow(
+                &skinned_vertex_input,
+                shadow_skinned_vert_module,
+                vk::CullModeFlags::NONE,
+            );
             device.destroy_shader_module(shadow_vert_module, None);
+            device.destroy_shader_module(shadow_skinned_vert_module, None);
             device.destroy_shader_module(shadow_frag_module, None);
 
             // Sky fullscreen triangle.
@@ -783,8 +852,11 @@ impl Pipeline {
                 debug_layout,
                 particle_layout,
                 standard,
+                standard_skinned,
                 shadow,
                 shadow_double_sided,
+                shadow_skinned,
+                shadow_skinned_double_sided,
                 sky,
                 particle_compute,
                 particle_finalize,
@@ -817,8 +889,13 @@ impl Pipeline {
             device.destroy_pipeline(self.particle_finalize, None);
             device.destroy_pipeline(self.particle_compute, None);
             device.destroy_pipeline(self.sky, None);
+            device.destroy_pipeline(self.shadow_skinned_double_sided, None);
+            device.destroy_pipeline(self.shadow_skinned, None);
             device.destroy_pipeline(self.shadow_double_sided, None);
             device.destroy_pipeline(self.shadow, None);
+            for pipeline in self.standard_skinned {
+                device.destroy_pipeline(pipeline, None);
+            }
             for pipeline in self.standard {
                 device.destroy_pipeline(pipeline, None);
             }

@@ -1,6 +1,7 @@
 use ash::vk;
 use glam::{Mat4, Quat, Vec3};
 
+use crate::assets::animation::Animator;
 use crate::physics::PhysicsWorld;
 use crate::scene::entity::ColliderShape;
 use crate::scene::world::World;
@@ -230,6 +231,27 @@ impl DebugDraw {
         self.line(origin, origin + dir * length, color);
     }
 
+    /// Draw a rig in X-ray wireframe: parent->child bone lines plus a tiny
+    /// three-axis cross marker at every joint. `model` is the entity model
+    /// matrix so joints follow the same transform as the skinned mesh.
+    pub fn draw_skeleton(&mut self, animator: &Animator, model: Mat4, color: [f32; 4]) {
+        let skeleton = animator.skeleton();
+        let positions = animator.joint_world_positions(model);
+        for (index, _) in skeleton.joints.iter().enumerate() {
+            if let Some(parent) = skeleton.parent(index) {
+                if let (Some(&start), Some(&end)) = (positions.get(parent), positions.get(index)) {
+                    self.line(start, end, color);
+                }
+            }
+        }
+        let marker = 0.04;
+        for &position in &positions {
+            self.line(position - Vec3::X * marker, position + Vec3::X * marker, color);
+            self.line(position - Vec3::Y * marker, position + Vec3::Y * marker, color);
+            self.line(position - Vec3::Z * marker, position + Vec3::Z * marker, color);
+        }
+    }
+
     /// Draw every collider body registered in the Jolt physics world.
     /// Green = sleeping dynamic, orange = active dynamic, cyan = trigger,
     /// subtle grey = static.
@@ -354,6 +376,25 @@ mod tests {
         assert_eq!(draw.line_count(), 1);
         let end = Vec3::from_array(draw.vertices()[1].position);
         assert!((end - Vec3::new(5.0, 0.0, 0.0)).length() < 1e-4);
+    }
+
+    #[test]
+    fn draw_skeleton_emits_bone_lines_and_joint_crosses() {
+        use crate::assets::animation::{Animator, procedural_rig};
+        let rig = procedural_rig();
+        let mut animator = Animator::new(rig.skeleton, rig.clips);
+        animator.play(0, true);
+        animator.update(0.25);
+        let mut draw = DebugDraw::new();
+        draw.draw_skeleton(&animator, Mat4::IDENTITY, [1.0; 4]);
+        // 2 parent->child bone lines + 3 joints * 3 axis crosses = 11 lines.
+        assert_eq!(draw.line_count(), 11);
+        // Scaled/translated Model moves markers with the entity.
+        draw.clear();
+        let model = Mat4::from_translation(Vec3::new(5.0, 0.0, 0.0));
+        draw.draw_skeleton(&animator, model, [1.0; 4]);
+        let first = Vec3::from_array(draw.vertices()[0].position);
+        assert!((first.x - 5.0).abs() < 2.0);
     }
 
     #[test]

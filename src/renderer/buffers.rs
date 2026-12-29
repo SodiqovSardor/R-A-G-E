@@ -52,6 +52,69 @@ pub struct MeshData {
     pub indices: Vec<u32>,
 }
 
+/// Skinned vertex used only by the dedicated skinned pipelines. Static meshes
+/// keep the lean 44-byte [`Vertex`] layout with zero extra attributes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SkinnedVertex {
+    pub pos: [f32; 3],
+    pub color: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    pub joints: [u32; 4],
+    pub weights: [f32; 4],
+}
+
+impl SkinnedVertex {
+    pub fn binding_description() -> vk::VertexInputBindingDescription {
+        vk::VertexInputBindingDescription::default()
+            .binding(0)
+            .stride(std::mem::size_of::<Self>() as u32)
+            .input_rate(vk::VertexInputRate::VERTEX)
+    }
+
+    pub fn attribute_descriptions() -> [vk::VertexInputAttributeDescription; 6] {
+        [
+            vk::VertexInputAttributeDescription::default()
+                .location(0)
+                .binding(0)
+                .format(vk::Format::R32G32B32_SFLOAT)
+                .offset(0),
+            vk::VertexInputAttributeDescription::default()
+                .location(1)
+                .binding(0)
+                .format(vk::Format::R32G32B32_SFLOAT)
+                .offset(12),
+            vk::VertexInputAttributeDescription::default()
+                .location(2)
+                .binding(0)
+                .format(vk::Format::R32G32B32_SFLOAT)
+                .offset(24),
+            vk::VertexInputAttributeDescription::default()
+                .location(3)
+                .binding(0)
+                .format(vk::Format::R32G32_SFLOAT)
+                .offset(36),
+            vk::VertexInputAttributeDescription::default()
+                .location(4)
+                .binding(0)
+                .format(vk::Format::R32G32B32A32_UINT)
+                .offset(44),
+            vk::VertexInputAttributeDescription::default()
+                .location(5)
+                .binding(0)
+                .format(vk::Format::R32G32B32A32_SFLOAT)
+                .offset(60),
+        ]
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SkinnedMeshData {
+    pub vertices: Vec<SkinnedVertex>,
+    pub indices: Vec<u32>,
+}
+
 const WHITE: [f32; 3] = [1.0, 1.0, 1.0];
 
 pub const CUBE_VERTICES: [Vertex; 24] = [
@@ -186,6 +249,47 @@ pub fn compute_aabb(vertices: &[Vertex]) -> Aabb {
         max = max.max(p);
     }
     Aabb::from_min_max(min, max)
+}
+
+pub fn compute_skinned_aabb(vertices: &[SkinnedVertex]) -> Aabb {
+    if vertices.is_empty() {
+        return Aabb::from_min_max(Vec3::ZERO, Vec3::ZERO);
+    }
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    for vertex in vertices {
+        let p = Vec3::from_array(vertex.pos);
+        min = min.min(p);
+        max = max.max(p);
+    }
+    Aabb::from_min_max(min, max)
+}
+
+pub fn compute_skinned_flat_normals(vertices: &mut [SkinnedVertex], indices: &[u32]) {
+    let mut accum = vec![Vec3::ZERO; vertices.len()];
+    for tri in indices.chunks_exact(3) {
+        let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if a >= vertices.len() || b >= vertices.len() || c >= vertices.len() {
+            continue;
+        }
+        let pa = Vec3::from_array(vertices[a].pos);
+        let pb = Vec3::from_array(vertices[b].pos);
+        let pc = Vec3::from_array(vertices[c].pos);
+        let face = (pb - pa).cross(pc - pa);
+        if face.length_squared() > 1e-12 {
+            accum[a] += face;
+            accum[b] += face;
+            accum[c] += face;
+        }
+    }
+    for (vertex, normal) in vertices.iter_mut().zip(accum.iter()) {
+        let n = normal.normalize_or_zero();
+        vertex.normal = if n.length_squared() > 0.5 {
+            [n.x, n.y, n.z]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+    }
 }
 
 pub fn compute_flat_normals(vertices: &mut [Vertex], indices: &[u32]) {
@@ -384,13 +488,23 @@ impl GpuBuffer {
     }
 
     pub fn write(&self, data: &[u8]) {
+        self.write_at(0, data);
+    }
+
+    /// Write bytes into a mapped host-visible buffer at `offset`. Out-of-range
+    /// slices are clamped; unmapped buffers ignore the call.
+    pub fn write_at(&self, offset: usize, data: &[u8]) {
         let Some(ptr) = self.mapped_ptr else {
             return;
         };
-        let len = data.len().min(self.size as usize);
+        let size = self.size as usize;
+        if offset >= size || data.is_empty() {
+            return;
+        }
+        let len = data.len().min(size - offset);
         if len > 0 {
             unsafe {
-                std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, len);
+                std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.add(offset), len);
             }
         }
     }
@@ -614,6 +728,9 @@ pub struct GpuMesh {
     pub index_buffer: GpuBuffer,
     pub index_count: u32,
     pub local_bounds: Aabb,
+    /// Present only for skinned meshes; static meshes keep `None` and stay on
+    /// the lean `Vertex` path.
+    pub skinned_vertex_buffer: Option<GpuBuffer>,
 }
 
 impl GpuMesh {
@@ -683,12 +800,98 @@ impl GpuMesh {
                 index_buffer,
                 index_count: data.indices.len() as u32,
                 local_bounds: compute_aabb(&data.vertices),
+                skinned_vertex_buffer: None,
+            })
+        }
+    }
+
+    /// Upload a skinned mesh. The skinned vertex buffer is device-local; a
+    /// minimal unused vertex buffer keeps the struct uniform for static paths.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn from_skinned_data(
+        device: &Device,
+        instance: &Instance,
+        physical_device: vk::PhysicalDevice,
+        queue: vk::Queue,
+        command_pool: vk::CommandPool,
+        staging: &mut StagingBuffer,
+        data: &SkinnedMeshData,
+    ) -> Result<Self, String> {
+        unsafe {
+            let vertex_bytes = std::slice::from_raw_parts(
+                data.vertices.as_ptr() as *const u8,
+                data.vertices.len() * std::mem::size_of::<SkinnedVertex>(),
+            );
+            let index_bytes = std::slice::from_raw_parts(
+                data.indices.as_ptr() as *const u8,
+                data.indices.len() * std::mem::size_of::<u32>(),
+            );
+            let dummy_vertex_buffer = GpuBuffer::new_device_local(
+                device,
+                instance,
+                physical_device,
+                std::mem::size_of::<SkinnedVertex>() as vk::DeviceSize,
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+            );
+            let skinned_vertex_buffer = GpuBuffer::new_device_local(
+                device,
+                instance,
+                physical_device,
+                vertex_bytes.len() as vk::DeviceSize,
+                vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            );
+            let index_buffer = GpuBuffer::new_device_local(
+                device,
+                instance,
+                physical_device,
+                index_bytes.len() as vk::DeviceSize,
+                vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            );
+            if let Err(err) = staging.upload_to_buffer(
+                device,
+                instance,
+                physical_device,
+                queue,
+                command_pool,
+                vertex_bytes,
+                skinned_vertex_buffer.buffer,
+                0,
+            ) {
+                dummy_vertex_buffer.destroy(device);
+                skinned_vertex_buffer.destroy(device);
+                index_buffer.destroy(device);
+                return Err(err);
+            }
+            if let Err(err) = staging.upload_to_buffer(
+                device,
+                instance,
+                physical_device,
+                queue,
+                command_pool,
+                index_bytes,
+                index_buffer.buffer,
+                0,
+            ) {
+                dummy_vertex_buffer.destroy(device);
+                skinned_vertex_buffer.destroy(device);
+                index_buffer.destroy(device);
+                return Err(err);
+            }
+            Ok(Self {
+                vertex_buffer: dummy_vertex_buffer,
+                index_buffer,
+                index_count: data.indices.len() as u32,
+                local_bounds: compute_skinned_aabb(&data.vertices),
+                skinned_vertex_buffer: Some(skinned_vertex_buffer),
             })
         }
     }
 
     pub unsafe fn destroy(&self, device: &Device) {
         unsafe {
+            if let Some(buffer) = &self.skinned_vertex_buffer {
+                buffer.destroy(device);
+            }
             self.vertex_buffer.destroy(device);
             self.index_buffer.destroy(device);
         }
